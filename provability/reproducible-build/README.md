@@ -95,3 +95,44 @@ None of this yet amounts to a reproducible build. It establishes *which
 source* a release claims to come from; proving that the source produces
 that binary is what the rest of this directory is for, and it is not
 implemented.
+
+## The one thing here that is implemented: `verify-web-vendor.sh`
+
+Everything above concerns the native binaries, where verification needs
+a reproducible build that does not exist yet. One part of the web
+surface can be verified today, because it has a public upstream artefact
+to compare against.
+
+`client/web/sodium.js` is a 740 KB prebuilt, minified libsodium.js. It is
+vendored on purpose: the web client loads no third-party origins, so no
+external party can execute code in a context holding user key material
+(whitepaper §8.5). But a large minified blob in a repository is exactly
+the thing a reader of a public client cannot check, and until now
+nothing recorded where it came from.
+
+`verify-web-vendor.sh` fetches the upstream file and compares it. Three
+checks, in order:
+
+1. The file in the tree matches the size and SHA-256 recorded in
+   `client/web/README.md`.
+2. `client/pubspec.lock` still pins the `sodium_libs` version this
+   script assumes. `sodium_libs` chooses the libsodium.js version, so an
+   unnoticed upgrade would leave the script passing against a stale
+   upstream tag. That is the failure this check exists to prevent.
+3. The recorded hash is the hash of
+   `jedisct1/libsodium.js` at tag `0.7.14`, path `dist/browsers/sodium.js`.
+
+It exits 0 only on a real match, 1 on mismatch, and 2 when it cannot
+perform the check at all (no network, no hashing tool), on the same
+principle as `verify.sh`: never report a verification it has not
+performed.
+
+As of 2026-11-27 it passes, and the vendored file is upstream libsodium.js
+0.7.14 unmodified.
+
+**What this does not cover.** `flutter_bootstrap.js`, `main.dart.js` and
+the CanvasKit assets are build output, not vendored third-party
+releases, so there is nothing public to diff them against. They need the
+reproducible build the rest of this directory describes. One of the two
+scripts `index.html` loads is now verifiable; the bundle as a whole is
+not, and §8.5's residual assumption is unchanged.
