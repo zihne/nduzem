@@ -6,7 +6,22 @@
 .pub/
 build/
 .packages
-pubspec.lock
+
+# pubspec.lock is deliberately NOT ignored. Flutter's guidance is to
+# commit the lock for an application and omit it for a library, and
+# `client/` is the only Dart package here and is an application.
+#
+# It is also load-bearing. provability/reproducible-build/verify-web-vendor.sh
+# reads the `sodium_libs` pin out of it to confirm the vendored
+# libsodium.js matches the version the project actually resolves. While
+# this file was ignored that check could never run on a clone: it took
+# the "no pubspec.lock, skipping pin check" branch and the script still
+# reported PASS, so the one guard against a silent sodium_libs upgrade
+# was inert for every reader. client/web/README.md also cites the pin
+# "in client/pubspec.lock", which a reader could not check.
+#
+# If you are re-adding `pubspec.lock` from a boilerplate .gitignore,
+# don't.
 
 # iOS
 client/ios/Pods/

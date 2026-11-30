@@ -57,6 +57,33 @@ The backend (FastAPI conduit + infrastructure) is **not** open source.
 > and **exits non-zero**: it verifies nothing today, and says so rather
 > than reporting a success it has not earned.
 
+### What you can verify today
+
+One thing, and it is the artefact most worth checking in a public client:
+the vendored libsodium build that the web app and the link-decrypt page
+both load.
+
+```
+./provability/reproducible-build/verify-web-vendor.sh
+```
+
+`client/web/sodium.js` is a 740 KB prebuilt, minified `sodium.js`. It is
+vendored rather than loaded from a CDN on purpose, so that no
+third-party origin can execute code in a context holding key material.
+The cost is a large opaque blob in the repository, so its provenance is
+published in [client/web/README.md](client/web/README.md) and the script
+above checks it against upstream
+[jedisct1/libsodium.js](https://github.com/jedisct1/libsodium.js) at the
+pinned tag. It exits 0 only on a byte-identical match, 1 on a mismatch,
+and 2 when it cannot perform the check at all.
+
+It does **not** cover `flutter_bootstrap.js`, `main.dart.js` or the
+CanvasKit assets. Those are compiled output with no public artefact to
+diff against, and they need the reproducible build described below. One
+of the two scripts the page loads is independently verifiable; the
+bundle as a whole is not. §8.5 of the whitepaper states the residual
+assumption that follows from that.
+
 For every released build, this repository publishes a **build manifest**
 recording the exact source commit, dependency lockfile hashes, and the
 resulting binary hash. To confirm that the app you installed from the App
