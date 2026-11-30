@@ -13,6 +13,7 @@ import '../../api/api_client.dart';
 import '../../api/links_api.dart';
 import '../../api/transfers_api.dart';
 import '../../api/users_api.dart';
+import '../../crypto/drop_key.dart';
 import '../../crypto/envelope.dart';
 import '../../crypto/file_crypto.dart';
 import '../../crypto/plaintext_destination.dart';
@@ -611,10 +612,31 @@ class TransferService {
                     'registered to decrypt received transfers.',
           );
         }
+        // Which keypair opens this depends on where the transfer came
+        // from. A transfer sent to this account is sealed to its
+        // identity key. One that arrived through a drop is sealed to
+        // the key the link carried, which since ADR-0041 is derived
+        // per drop — so the identity key will not open it, and a
+        // sealed box carries no key identifier to work that out from.
+        // `drop_id` on the download response is the only signal.
+        final Uint8List openPublic;
+        final Uint8List openPrivate;
+        if (dl.dropId != null && dl.dropId!.isNotEmpty) {
+          final derived = DropKeys(_sodium).derive(
+            identityPrivate: identityPriv,
+            dropId: dl.dropId!,
+          );
+          openPublic = derived.publicKey;
+          openPrivate = derived.privateKey;
+        } else {
+          openPublic = identityPub;
+          openPrivate = identityPriv;
+        }
+
         final fileKey = _sealedBox.sealOpen(
           ciphertext: base64Decode(dl.wrappedKeyB64!),
-          recipientIdentityPublic: identityPub,
-          recipientIdentityPrivate: identityPriv,
+          recipientIdentityPublic: openPublic,
+          recipientIdentityPrivate: openPrivate,
         );
 
         // 5. Decrypt enc_header (small, in-memory — unchanged from M2).

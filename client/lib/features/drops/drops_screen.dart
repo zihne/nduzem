@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../api/drops_api.dart';
+import '../../crypto/drop_key.dart';
 import '../../storage/secure_storage.dart';
 import '../../widgets/max_width_content.dart';
 import '../auth/auth_providers.dart';
@@ -47,17 +50,23 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
     }
   }
 
-  /// The owner's own X25519 public key, read from THIS device.
+  /// The owner's own X25519 **private** key, read from THIS device.
+  ///
+  /// The private half, where v1 read the public one, because the link
+  /// now carries a key *derived* from it per drop rather than the
+  /// identity key itself (ADR-0041 decision 1). The private key never
+  /// leaves this method's caller and nothing derived from it is
+  /// reversible.
   ///
   /// Not from the API, deliberately — see `drop_link.dart`. If it is
   /// missing (a browser that has never held this account's keys, or a
   /// device awaiting a key restore) we refuse to produce a link rather
   /// than produce one nobody can upload through.
-  Future<String?> _ownIdentityPub() async {
+  Future<String?> _ownIdentityPriv() async {
     final session = ref.read(authSessionProvider).valueOrNull;
     if (session == null) return null;
     final storage = ref.read(secureStorageProvider);
-    return storage.read(SecureStore.identityPublicKeyFor(session.userId));
+    return storage.read(SecureStore.identityPrivateKeyFor(session.userId));
   }
 
   Future<void> _create() async {
@@ -69,8 +78,8 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
 
     setState(() => _busy = true);
     try {
-      final identityPub = await _ownIdentityPub();
-      if (identityPub == null || identityPub.isEmpty) {
+      final identityPrivB64 = await _ownIdentityPriv();
+      if (identityPrivB64 == null || identityPrivB64.isEmpty) {
         throw StateError(
           'This device does not hold your keys, so it cannot build an '
           'upload link. Restore your key first, then try again.',
@@ -82,6 +91,20 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
         maxUploads: spec.maxFiles,
         expiresInDays: spec.expiresInDays,
       );
+
+      // The per-drop key takes the drop id as an input, so it can only
+      // be derived once the drop exists. Deterministic, so nothing is
+      // stored: this same keypair is re-derived whenever an arrival
+      // needs opening, including on another device after a
+      // recovery-key restore.
+      final sodium = await ref.read(sodiumProvider.future);
+      final identityPriv = Uint8List.fromList(base64Decode(identityPrivB64));
+      final dropKey = DropKeys(sodium).derive(
+        identityPrivate: identityPriv,
+        dropId: created.dropId,
+      );
+      identityPriv.fillRange(0, identityPriv.length, 0);
+
       final config = ref.read(appConfigProvider);
       final url = buildDropUploadUrl(
         // appUrlBase, NOT shareUrlBase. The share host is the bare
@@ -90,7 +113,7 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
         // marketing site and does nothing.
         appUrlBase: config.appUrlBase,
         dropId: created.dropId,
-        identityPubB64: identityPub,
+        dropKeyB64: dropKey.publicKeyB64,
       );
       if (!mounted) return;
       await showDialog<void>(

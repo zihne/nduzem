@@ -24,10 +24,10 @@ import '../../crypto/suite_keys.dart';
 /// WHAT MAKES THIS DIFFERENT FROM A NORMAL SEND
 ///
 /// 1. The recipient's key comes from the URL fragment, handed in as
-///    [ownerIdentityPub]. It is NOT fetched from the API, so a
-///    compromised server cannot substitute its own and read the upload.
-///    The caller is responsible for taking it from `#k=` and nowhere
-///    else.
+///    [DropUploadService.upload]'s `dropKey`. It is NOT fetched from
+///    the API, so a compromised server cannot substitute its own and
+///    read the upload. The caller is responsible for taking it from
+///    the route's `?k=` and nowhere else.
 /// 2. The sender keypair is **generated here, per upload, and
 ///    discarded**. There is no account to sign with.
 /// 3. Therefore the signature proves only that whoever encrypted the
@@ -65,9 +65,15 @@ class DropUploadService {
 
   /// Encrypt [source] and upload it through [dropId].
   ///
-  /// [ownerIdentityPub] is the owner's X25519 public key, taken from the
-  /// link fragment. Throws [ArgumentError] if it is empty rather than
-  /// sealing to nothing.
+  /// [dropKey] is the X25519 public key taken from the link fragment.
+  /// Throws [ArgumentError] if it is empty rather than sealing to
+  /// nothing.
+  ///
+  /// Since ADR-0041 this is a key derived for this one drop, not the
+  /// owner's identity key. Nothing here depends on which it is — the
+  /// uploader seals to whatever the fragment carries, and that is the
+  /// whole security property — but the name should not claim an
+  /// identity the value no longer has.
   /// [knownInfo] lets a multi-file submission share one `GET /info`
   /// across all its files. Without it this method fetches info per
   /// file, which for ten files is ten calls against a bucket of ten —
@@ -81,15 +87,15 @@ class DropUploadService {
     required String dropId,
     required String password,
     required PlaintextSource source,
-    required Uint8List ownerIdentityPub,
+    required Uint8List dropKey,
     DropUploadInfo? knownInfo,
     void Function(DropUploadPhase phase, int done, int total)? onProgress,
   }) async {
-    if (ownerIdentityPub.isEmpty) {
+    if (dropKey.isEmpty) {
       throw ArgumentError.value(
-        ownerIdentityPub,
-        'ownerIdentityPub',
-        'the owner key from the link fragment is required; without it '
+        dropKey,
+        'dropKey',
+        'the key from the link fragment is required; without it '
             'there is nobody to seal the file to',
       );
     }
@@ -122,7 +128,7 @@ class DropUploadService {
     // server cannot read the upload.
     final wrappedKey = SealedBox(_sodium).seal(
       message: fileKey,
-      recipientIdentityPublic: ownerIdentityPub,
+      recipientIdentityPublic: dropKey,
     );
 
     final ticket = await _api.initiate(

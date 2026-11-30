@@ -69,6 +69,11 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
         wrappedKeyB64: a.wrappedKeyB64,
         encHeaderB64: a.encHeaderB64,
         cryptoSuite: a.cryptoSuite,
+        // Every arrival on this screen came through this drop, so its
+        // K_file is sealed to the drop's derived key, not to the
+        // account identity key (ADR-0041). Omitting this would show
+        // every filename as unopenable.
+        dropId: widget.dropId,
       );
       if (header != null && mounted) {
         setState(() => _names[a.transferId] = header.filename);

@@ -138,7 +138,7 @@ void main() async {
           dropId: 'd-1',
           password: 'K7M2-PQRX-39TB',
           source: _MemorySource(List<int>.filled(4096, 7)),
-          ownerIdentityPub: owner.identityPublic,
+          dropKey: owner.identityPublic,
         );
         expect(out.transferId, 't-1');
         expect(out.byteCount, 1234);
@@ -189,7 +189,7 @@ void main() async {
           dropId: 'd-1',
           password: 'pw',
           source: _MemorySource(List<int>.filled(64, 1)),
-          ownerIdentityPub: owner.identityPublic,
+          dropKey: owner.identityPublic,
         );
 
         final stranger = keys.generate();
@@ -235,7 +235,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(List<int>.filled(32, i)),
-            ownerIdentityPub: owner.identityPublic,
+            dropKey: owner.identityPublic,
           );
         }
         expect(seen.toSet().length, 3, reason: 'keys were reused');
@@ -267,7 +267,7 @@ void main() async {
           dropId: 'd-1',
           password: 'pw',
           source: _MemorySource(plaintext),
-          ownerIdentityPub: owner.identityPublic,
+          dropKey: owner.identityPublic,
         );
 
         expect(captured, hasLength(1));
@@ -323,7 +323,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(List<int>.filled(32, i)),
-            ownerIdentityPub: owner.identityPublic,
+            dropKey: owner.identityPublic,
             knownInfo: shared,
           );
         }
@@ -335,7 +335,7 @@ void main() async {
           dropId: 'd-1',
           password: 'pw',
           source: _MemorySource(const [1, 2, 3]),
-          ownerIdentityPub: owner.identityPublic,
+          dropKey: owner.identityPublic,
         );
         verify(() => api.info(any())).called(1);
       });
@@ -351,7 +351,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(const [1, 2, 3]),
-            ownerIdentityPub: owner.identityPublic,
+            dropKey: owner.identityPublic,
             knownInfo: const DropUploadInfo(
               open: false,
               maxBytes: 1024,
@@ -383,7 +383,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(const [1, 2, 3]),
-            ownerIdentityPub: owner.identityPublic,
+            dropKey: owner.identityPublic,
           ),
           throwsA(isA<DropClosedException>()),
         );
@@ -406,7 +406,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(List<int>.filled(5000, 1)),
-            ownerIdentityPub: owner.identityPublic,
+            dropKey: owner.identityPublic,
           ),
           throwsA(isA<DropFileTooLargeException>()),
         );
@@ -429,7 +429,7 @@ void main() async {
             dropId: 'd-1',
             password: 'pw',
             source: _MemorySource(const [1]),
-            ownerIdentityPub: Uint8List(0),
+            dropKey: Uint8List(0),
           ),
           throwsA(isA<ArgumentError>()),
         );

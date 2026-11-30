@@ -33,15 +33,24 @@ class DropUploadScreen extends ConsumerStatefulWidget {
   const DropUploadScreen({
     super.key,
     required this.dropId,
-    required this.ownerKeyParam,
+    required this.dropKeyParam,
+    required this.versionParam,
   });
 
   final String dropId;
 
-  /// The `k` parameter of the client-side route — the owner's X25519
+  /// The `k` parameter of the client-side route — the per-drop X25519
   /// public key, base64url. It lives inside the URL fragment, which
   /// browsers never transmit, so the server never sees it.
-  final String? ownerKeyParam;
+  ///
+  /// Per-drop, not the owner's identity key: two links from the same
+  /// owner have nothing in common (ADR-0041 decision 1).
+  final String? dropKeyParam;
+
+  /// The `v` parameter — which fragment format this link was written
+  /// in. Absent means v1, which this build refuses rather than
+  /// honouring; see [DropLinkVersion.legacy].
+  final String? versionParam;
 
   @override
   ConsumerState<DropUploadScreen> createState() => _DropUploadScreenState();
@@ -78,7 +87,16 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
     // disabled — choosing a file happens to call setState, so the other
     // order worked, which is what made it look intermittent.
     _password.addListener(_onPasswordChanged);
-    _loadInfo();
+    // Only ask the server about a link this page might actually use.
+    // A refused link — wrong fragment version, or no key at all — is
+    // decided entirely from the URL, and `GET /v1/uploads/{id}` is
+    // IP-rate-limited for anonymous callers. Asking anyway would spend
+    // that budget on an answer that changes nothing, and would hand
+    // the server a drop id it had no other way to learn, for a link
+    // whose upload is never going to happen.
+    if (_version == DropLinkVersion.supported && _dropKey != null) {
+      _loadInfo();
+    }
   }
 
   void _onPasswordChanged() {
@@ -92,12 +110,16 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
     super.dispose();
   }
 
-  /// The owner's X25519 public key, lifted out of `#k=`.
+  /// The per-drop X25519 public key, lifted out of `?k=`.
   ///
   /// Parsing lives in `drop_link.dart` beside the builder that produced
   /// the link, so the two cannot drift, and so it can be tested without
   /// a widget.
-  Uint8List? get _ownerKey => decodeOwnerKeyParam(widget.ownerKeyParam);
+  Uint8List? get _dropKey => decodeDropKeyParam(widget.dropKeyParam);
+
+  /// Which fragment format this link claims to be.
+  DropLinkVersion get _version =>
+      classifyDropLinkVersion(widget.versionParam);
 
   Future<void> _loadInfo() async {
     try {
@@ -147,7 +169,7 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   int get _failedCount => _results.values.where((e) => e != null).length;
 
   Future<void> _send() async {
-    final key = _ownerKey;
+    final key = _dropKey;
     if (_files.isEmpty || key == null) return;
     setState(() {
       _busy = true;
@@ -202,7 +224,7 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
           dropId: widget.dropId,
           password: _password.text.trim(),
           source: _files[i].source,
-          ownerIdentityPub: key,
+          dropKey: key,
           // One info call for the whole submission. Fetched fresh at
           // the start of the run below, so it still reflects a link
           // that was open when the user pressed Send.
@@ -309,7 +331,31 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   }
 
   Widget _body(TextTheme text) {
-    if (_ownerKey == null) {
+    // Version before key: a v1 link has a perfectly well-formed `k`,
+    // so the key check below would pass and the upload would succeed
+    // and be permanently unopenable. Telling someone their document
+    // was delivered when it was not is the worst outcome available
+    // here, so this check comes first and refuses.
+    switch (_version) {
+      case DropLinkVersion.legacy:
+        return _Message(
+          title: 'This link is out of date',
+          body: 'It was created by an older version of Nduzem and can no '
+              'longer be used. Ask the person who sent it for a new '
+              'link — anything uploaded through this one could not be '
+              'opened by them.',
+        );
+      case DropLinkVersion.unsupported:
+        return _Message(
+          title: 'This link needs a newer version of this page',
+          body: 'Reload the page to pick up the latest version. If you '
+              'still see this, ask the person who sent the link to '
+              'check it.',
+        );
+      case DropLinkVersion.supported:
+        break;
+    }
+    if (_dropKey == null) {
       return _Message(
         title: 'This link is incomplete',
         body: 'Part of the link is missing, which can happen when a link is '
