@@ -1,12 +1,13 @@
-/// Composing the upload link for a file drop (ADR-0040 decision 2).
+/// Composing the upload link for a file drop (ADR-0040 decision 2,
+/// ADR-0041 decision 1).
 ///
 /// Kept in its own file, away from any widget, because this is the
 /// security-critical line of the whole feature and it should be
 /// readable and testable on its own.
 ///
-/// WHY THE CLIENT BUILDS THIS AND NOT THE SERVER. The link carries the
-/// owner's X25519 `identity_pub` in the URL *fragment*. The uploader's
-/// browser seals `K_file` to that key, and the uploader has no prior
+/// WHY THE CLIENT BUILDS THIS AND NOT THE SERVER. The link carries an
+/// X25519 public key in the URL *fragment*. The uploader's browser
+/// seals `K_file` to that key, and the uploader has no prior
 /// relationship with the owner and no fingerprint to check it against.
 /// So whoever supplies the key decides who can read the uploads.
 ///
@@ -15,13 +16,23 @@
 /// participant could detect it. Taking the key from the owner's own
 /// device removes the server from that position entirely — which is why
 /// `POST /v1/drops` deliberately returns no link and no public key, and
-/// why this function takes `identityPub` from local key material rather
-/// than from any response.
+/// why this function takes the key from local key material rather than
+/// from any response.
 ///
 /// The fragment is also never transmitted by the browser, so the server
 /// does not learn it even incidentally. Same property link mode relies
 /// on for `K_file`, and the same one `privacy.html` and the whitepaper
 /// mean by "a fragment we never see".
+///
+/// WHICH KEY, AND WHY IT CHANGED (v2). Until v2 the key was the owner's
+/// long-term `identity_pub`, byte-identical in every link they ever
+/// created. Two uploaders holding two of the same owner's links could
+/// compare the `k` parameter and learn they share a counterparty —
+/// requiring no leak and no compromise, only that they compare notes.
+/// In legal work those two uploaders are routinely adverse: opposing
+/// parties, multiple claimants, witnesses in one matter. v2 carries a
+/// per-drop key derived in `crypto/drop_key.dart`, so two links of the
+/// same owner have nothing in common.
 ///
 /// WHY THE KEY IS A QUERY PARAMETER *INSIDE* THE FRAGMENT. The web app
 /// has no `usePathUrlStrategy()`, so Flutter web uses the default hash
@@ -30,15 +41,20 @@
 /// treat `k=...` as the route and it fails an assertion before the
 /// screen is ever built.
 ///
-/// So the route and the key share the fragment:
+/// So the route and its parameters share the fragment:
 ///
-///     https://app.nduzem.com/#/drop/<id>?k=<owner identity pub>
+///     https://app.nduzem.com/#/drop/<id>?v=2&k=<per-drop public key>
 ///
 /// The security property is unchanged, and this is the part worth being
 /// sure about: browsers transmit nothing after `#`, so a `?k=` sitting
 /// inside the fragment is as invisible to the server as a bare
 /// fragment was. It is a query parameter of the client-side route, not
 /// of the HTTP request — the server sees `GET /`.
+///
+/// The drop id is already the route's path segment, so the fragment
+/// does not restate it. ADR-0041 writes the layout as
+/// `v2 | drop_id | k_d | enc_attr`, which is shorthand for the fields
+/// rather than a byte concatenation.
 ///
 /// Link mode does not hit this because its web decrypt page is a static
 /// page in `infra/www` that reads `location.hash` itself, rather than a
@@ -48,10 +64,18 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
-/// Build `https://<host>/#/drop/<id>?k=<identity_pub>`.
+/// The fragment format this client writes.
 ///
-/// [identityPubB64] must be the owner's own X25519 public key, read from
-/// this device.
+/// Bumped when the meaning of any fragment field changes, so that an
+/// older or newer link is *refused* rather than misread. v1 links
+/// carried `identity_pub` in `k` and no `v` at all.
+const int dropFragmentVersion = 2;
+
+/// Build `https://<host>/#/drop/<id>?v=2&k=<per-drop public key>`.
+///
+/// [dropKeyB64] must be the public half of the keypair derived for this
+/// drop by `DropKeys.derive` — never the owner's `identity_pub`, which
+/// is what made v1 links linkable to one another.
 ///
 /// [appUrlBase] is where the WEB APP is served (`app.nduzem.com`), not
 /// `AppConfig.appUrlBase`. The share host is the bare marketing
@@ -60,23 +84,23 @@ import 'dart:typed_data';
 String buildDropUploadUrl({
   required Uri appUrlBase,
   required String dropId,
-  required String identityPubB64,
+  required String dropKeyB64,
 }) {
   if (dropId.isEmpty) {
     throw ArgumentError.value(dropId, 'dropId', 'must not be empty');
   }
-  if (identityPubB64.isEmpty) {
+  if (dropKeyB64.isEmpty) {
     throw ArgumentError.value(
-      identityPubB64,
-      'identityPubB64',
-      'must not be empty. A drop link without the owner key is unusable, '
-          'and silently producing one would look like it worked',
+      dropKeyB64,
+      'dropKeyB64',
+      'must not be empty. A drop link without the per-drop key is '
+          'unusable, and silently producing one would look like it worked',
     );
   }
 
   // base64url without padding, matching link mode's K_file encoding so
   // the web side has one decoding path rather than two.
-  final k = identityPubB64
+  final k = dropKeyB64
       .replaceAll('+', '-')
       .replaceAll('/', '_')
       .replaceAll('=', '');
@@ -87,11 +111,10 @@ String buildDropUploadUrl({
       ? appUrlBase.path.substring(0, appUrlBase.path.length - 1)
       : appUrlBase.path;
   final origin = appUrlBase.replace(path: trimmed).toString();
-  return '$origin/#/drop/$dropId?k=$k';
+  return '$origin/#/drop/$dropId?v=$dropFragmentVersion&k=$k';
 }
 
-
-/// Recover the owner's X25519 public key from the `k` parameter of a
+/// Recover the per-drop X25519 public key from the `k` parameter of a
 /// drop link.
 ///
 /// The inverse of [buildDropUploadUrl], kept beside it so the two
@@ -104,7 +127,7 @@ String buildDropUploadUrl({
 /// everything after the `#`. The uploader page must say the link is
 /// incomplete, because the alternative is encrypting a document to
 /// nothing and reporting success.
-Uint8List? decodeOwnerKeyParam(String? value) {
+Uint8List? decodeDropKeyParam(String? value) {
   if (value == null || value.isEmpty) return null;
   try {
     var b64 = value.replaceAll('-', '+').replaceAll('_', '/');
@@ -114,4 +137,42 @@ Uint8List? decodeOwnerKeyParam(String? value) {
   } on FormatException {
     return null;
   }
+}
+
+/// What the uploader page should do with a link's `v` parameter.
+enum DropLinkVersion {
+  /// `v` matches [dropFragmentVersion]. Proceed.
+  supported,
+
+  /// No `v` at all: a v1 link, whose `k` is the owner's `identity_pub`.
+  ///
+  /// Refused rather than honoured. Sealing to the key in a v1 link
+  /// still *works* — it produces ciphertext the owner cannot open,
+  /// because their client now derives a per-drop key and that is the
+  /// only private half it will try. Accepting the upload would tell
+  /// the uploader their document was delivered when it was not, which
+  /// is the worst of the three outcomes.
+  legacy,
+
+  /// A `v` this build does not know. Also refused: a newer link may
+  /// put different meaning in `k`, and guessing produces an upload
+  /// nobody can read.
+  unsupported,
+}
+
+/// Classify the `v` parameter of a drop link's in-fragment route.
+///
+/// Deliberately strict in both directions. The security-relevant case
+/// is not a malformed link but a *well-formed link from another
+/// version*, which would otherwise encrypt successfully to a key the
+/// owner never derives.
+DropLinkVersion classifyDropLinkVersion(String? value) {
+  if (value == null || value.isEmpty) return DropLinkVersion.legacy;
+  // An exact string match, not `int.tryParse`. The version is a token,
+  // not a quantity, and `int.tryParse` silently accepts surrounding
+  // whitespace — `int.tryParse(' 2')` is 2 — so a parse-based check
+  // treats values this build never writes as its own. Comparing against
+  // the canonical spelling admits exactly what the builder emits.
+  if (value == '$dropFragmentVersion') return DropLinkVersion.supported;
+  return DropLinkVersion.unsupported;
 }

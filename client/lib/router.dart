@@ -116,7 +116,8 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: '/drop/:dropId',
         builder: (context, state) => DropUploadScreen(
           dropId: state.pathParameters['dropId'] ?? '',
-          ownerKeyParam: state.uri.queryParameters['k'],
+          dropKeyParam: state.uri.queryParameters['k'],
+          versionParam: state.uri.queryParameters['v'],
         ),
       ),
       GoRoute(

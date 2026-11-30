@@ -15,7 +15,7 @@ void main() {
     final url = buildDropUploadUrl(
       appUrlBase: Uri.parse('https://nduzem.com'),
       dropId: 'abc-123',
-      identityPubB64: pub,
+      dropKeyB64: pub,
     );
     final parsed = Uri.parse(url);
 
@@ -25,7 +25,10 @@ void main() {
     // '/' — the server sees `GET /` and learns nothing else.
     expect(parsed.path, '/');
     expect(parsed.query, isEmpty);
-    expect(parsed.fragment, '/drop/abc-123?k=${pub.replaceAll('=', '')}');
+    expect(
+      parsed.fragment,
+      '/drop/abc-123?v=2&k=${pub.replaceAll('=', '')}',
+    );
 
     // The whole point: the key must not appear anywhere the browser
     // would transmit. A regression here silently breaks the security
@@ -39,9 +42,9 @@ void main() {
     final url = buildDropUploadUrl(
       appUrlBase: Uri.parse('https://nduzem.com'),
       dropId: 'd',
-      identityPubB64: 'ab+cd/ef==',
+      dropKeyB64: 'ab+cd/ef==',
     );
-    expect(url.split('?k=').last, 'ab-cd_ef');
+    expect(url.split('&k=').last, 'ab-cd_ef');
   });
 
   test('normalises a base with or without a trailing slash', () {
@@ -49,9 +52,13 @@ void main() {
       final url = buildDropUploadUrl(
         appUrlBase: Uri.parse(base),
         dropId: 'x',
-        identityPubB64: pub,
+        dropKeyB64: pub,
       );
-      expect(Uri.parse(url).fragment, startsWith('/drop/x?k='), reason: base);
+      expect(
+        Uri.parse(url).fragment,
+        startsWith('/drop/x?v=2&k='),
+        reason: base,
+      );
       expect(url, isNot(contains('//#')));
     }
   });
@@ -63,7 +70,7 @@ void main() {
       () => buildDropUploadUrl(
         appUrlBase: Uri.parse('https://nduzem.com'),
         dropId: 'x',
-        identityPubB64: '',
+        dropKeyB64: '',
       ),
       throwsArgumentError,
     );
@@ -71,7 +78,7 @@ void main() {
       () => buildDropUploadUrl(
         appUrlBase: Uri.parse('https://nduzem.com'),
         dropId: '',
-        identityPubB64: pub,
+        dropKeyB64: pub,
       ),
       throwsArgumentError,
     );
@@ -93,7 +100,7 @@ void main() {
       final url = buildDropUploadUrl(
         appUrlBase: config.appUrlBase,
         dropId: 'd-1',
-        identityPubB64: pub,
+        dropKeyB64: pub,
       );
       expect(url, startsWith('https://app.nduzem.com/#/drop/d-1'));
       expect(url, isNot(contains('//nduzem.com')));
@@ -107,7 +114,65 @@ void main() {
     });
   });
 
-  group('decodeOwnerKeyParam', () {
+  group('the version parameter', () {
+    test('is written into every link this build produces', () {
+      // Without it an older link is indistinguishable from a current
+      // one, and the uploader page cannot refuse what it cannot
+      // recognise.
+      final url = buildDropUploadUrl(
+        appUrlBase: Uri.parse('https://nduzem.com'),
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      final route = Uri.parse(Uri.parse(url).fragment);
+      expect(route.queryParameters['v'], '2');
+      expect(dropFragmentVersion, 2);
+    });
+
+    test('a link this build wrote is classified as supported', () {
+      final url = buildDropUploadUrl(
+        appUrlBase: Uri.parse('https://nduzem.com'),
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      final route = Uri.parse(Uri.parse(url).fragment);
+      expect(
+        classifyDropLinkVersion(route.queryParameters['v']),
+        DropLinkVersion.supported,
+      );
+    });
+
+    test('a v1 link — no `v` at all — is legacy, not supported', () {
+      // This is the case that matters. A v1 link's `k` is a perfectly
+      // well-formed X25519 key, so every other check passes and the
+      // upload would succeed sealed to a key the owner's client never
+      // derives. The uploader would be told their document was
+      // delivered when it cannot be opened.
+      final v1 = 'https://nduzem.com/#/drop/d-1?k=${pub.replaceAll('=', '')}';
+      final route = Uri.parse(Uri.parse(v1).fragment);
+
+      expect(route.queryParameters['v'], isNull);
+      expect(
+        classifyDropLinkVersion(route.queryParameters['v']),
+        DropLinkVersion.legacy,
+      );
+      // The key itself still parses — which is exactly why the version
+      // check cannot be skipped.
+      expect(decodeDropKeyParam(route.queryParameters['k']), isNotNull);
+    });
+
+    test('an unknown version is refused rather than guessed', () {
+      for (final v in ['3', '1', '0', '99', 'two', '', '2.0', ' 2']) {
+        expect(
+          classifyDropLinkVersion(v),
+          v.isEmpty ? DropLinkVersion.legacy : DropLinkVersion.unsupported,
+          reason: 'v=$v',
+        );
+      }
+    });
+  });
+
+  group('decodeDropKeyParam', () {
     test('round-trips with the builder', () {
       // The property that matters: whatever the owner's client puts in
       // a link, the uploader's page recovers byte for byte. A parser
@@ -115,18 +180,18 @@ void main() {
       final url = buildDropUploadUrl(
         appUrlBase: Uri.parse('https://nduzem.com'),
         dropId: 'd-1',
-        identityPubB64: pub,
+        dropKeyB64: pub,
       );
       // Parse the in-fragment route the way go_router does, then take
       // its `k` parameter — exactly the path the router follows.
       final route = Uri.parse(Uri.parse(url).fragment);
-      final recovered = decodeOwnerKeyParam(route.queryParameters['k']);
+      final recovered = decodeDropKeyParam(route.queryParameters['k']);
       expect(recovered, isNotNull);
       expect(recovered, equals(base64Decode(pub)));
     });
 
     test('handles base64url without padding', () {
-      final recovered = decodeOwnerKeyParam('ab-cd_ef');
+      final recovered = decodeDropKeyParam('ab-cd_ef');
       expect(recovered, equals(base64Decode('ab+cd/ef')));
     });
 
@@ -137,11 +202,11 @@ void main() {
       final stripped = key.replaceAll('+', '-').replaceAll('/', '_')
           .replaceAll('=', '');
       expect(stripped.length % 4, isNot(0), reason: 'needs padding back');
-      expect(decodeOwnerKeyParam(stripped), hasLength(32));
+      expect(decodeDropKeyParam(stripped), hasLength(32));
     });
 
     test('decodes a value taken from the route query', () {
-      final recovered = decodeOwnerKeyParam('ab-cd_ef');
+      final recovered = decodeDropKeyParam('ab-cd_ef');
       expect(recovered, equals(base64Decode('ab+cd/ef')));
     });
 
@@ -155,7 +220,7 @@ void main() {
         '',
         '!!!not base64!!!',
       ]) {
-        expect(decodeOwnerKeyParam(bad), isNull, reason: '$bad');
+        expect(decodeDropKeyParam(bad), isNull, reason: '$bad');
       }
     });
   });

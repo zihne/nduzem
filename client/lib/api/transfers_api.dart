@@ -201,6 +201,7 @@ class TransfersApi {
       senderSigningPubB64: body['sender_signing_pub'] as String?,
       senderId: body['sender_id'] as String?,
       senderHandle: body['sender_handle'] as String?,
+      dropId: body['drop_id'] as String?,
     );
   }
 
@@ -360,6 +361,7 @@ class DownloadTransferResponse {
     required this.senderSigningPubB64,
     required this.senderId,
     required this.senderHandle,
+    this.dropId,
   });
   final String downloadUrl;
   final String? wrappedKeyB64; // null in link mode (M5)
@@ -390,5 +392,16 @@ class DownloadTransferResponse {
   /// on-device transfer history so past receives display as `@alice`
   /// rather than a bare UUID prefix (client ADR-0007).
   final String? senderHandle;
+
+  /// The drop this transfer arrived through, or null for app- and
+  /// link-mode transfers.
+  ///
+  /// Required to decrypt, not merely to display: a drop transfer's
+  /// `wrapped_key` is sealed to a key derived per drop rather than to
+  /// this account's identity key (ADR-0041), so the receive path needs
+  /// this to know which private half to derive. Mirrored from /inbox
+  /// because a recipient can reach /download without ever loading the
+  /// inbox — from a notification, or straight to `/receive/<id>`.
+  final String? dropId;
 }
 
