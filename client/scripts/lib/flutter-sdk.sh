@@ -58,7 +58,36 @@ fi
 # with an unhandled FileSystemException and takes the build with it. The
 # failure only appears when flutter happens to have an upgrade notice, so it
 # looks random and unrelated to whatever else changed.
-FLUTTER_FULL="$("${FLUTTER[@]}" --version 2>/dev/null)"
+#
+# stderr is kept, in a file, rather than discarded. Discarding it is
+# right for the happy path — flutter's "a new version is available" box
+# would otherwise land in the version string — but it also threw away
+# the only explanation when the command printed nothing at all. An empty
+# version then rendered as "this SDK is: unknown" and the mismatch
+# message below sent the reader off to reinstall a 1.6 GB SDK they
+# already had. That happened.
+_vlog="$(mktemp "${TMPDIR:-/tmp}/flutter-version.XXXXXX")"
+FLUTTER_FULL="$("${FLUTTER[@]}" --version 2>"$_vlog")" || _version_rc=$?
+_verr="$(sed 's/^/  /' "$_vlog" 2>/dev/null)"
+rm -f "$_vlog"
+
+# No output is a different failure from the wrong output, and the exit
+# status is checked here because nothing else looks at it: a
+# `flutter --version` that died was previously indistinguishable from
+# one that printed a version this script could not parse.
+if [[ -z "${FLUTTER_FULL//[[:space:]]/}" ]]; then
+    fail "\`${FLUTTER[*]} --version\` printed no version (exit ${_version_rc:-0}).
+
+This is NOT a version mismatch, and reinstalling the SDK will probably
+not help. What it wrote to stderr:
+
+${_verr:-  (nothing)}
+
+Usually another flutter command still holds the SDK startup lock, or the
+tool is rebuilding its snapshot — both transient, so re-run the build
+first. If it persists, run the command above by hand and read the error."
+fi
+
 _first_line="${FLUTTER_FULL%%$'\n'*}"
 # "Flutter 3.47.0-0.2.pre • channel beta • https://…"
 _actual="$(printf '%s\n' "$_first_line" | awk '{print $2}')"
@@ -82,4 +111,4 @@ if they disagree."
 fi
 
 printf '%s\n' "$_first_line"
-unset _fvmrc _first_line _actual
+unset _fvmrc _first_line _actual _vlog _verr _version_rc
