@@ -11,6 +11,7 @@ import '../../crypto/drop_key.dart';
 import '../../storage/secure_storage.dart';
 import '../../widgets/max_width_content.dart';
 import '../auth/auth_providers.dart';
+import 'drop_fields.dart';
 import 'drop_link.dart';
 
 /// Upload links — the owner's side of a file drop (ADR-0040, phase 4a).
@@ -175,6 +176,10 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
         dropId: created.dropId,
         dropKeyB64: dropKey.publicKeyB64,
         attrB64: attrB64,
+        // Normalised and capped inside the encoder, so the link cannot
+        // carry a label the uploader's page would refuse to render.
+        // Null when the owner asked for nothing, which is the default.
+        fieldsB64: encodeDropFieldLabels(spec.fieldLabels),
       );
       if (!mounted) return;
       await showDialog<void>(
@@ -339,10 +344,16 @@ class _NewLinkSpec {
     required this.maxFiles,
     required this.expiresInDays,
     this.attributionLabel,
+    this.fieldLabels = const [],
   });
   final String label;
   final int maxFiles;
   final int expiresInDays;
+
+  /// References to ask the uploader for, in the order they should
+  /// appear (ADR-0041 decision 3). Empty means the uploader sees a
+  /// file picker and nothing else, which is the default.
+  final List<String> fieldLabels;
 
   /// The name to show an uploader who has the password, or null for an
   /// anonymous link (ADR-0041 decision 2).
@@ -371,8 +382,16 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
 
   final _attribution = TextEditingController();
 
+  /// One controller per reference the owner is asking for. Grows on
+  /// "Add another", never past [dropFieldsMax].
+  final _fields = <TextEditingController>[TextEditingController()];
+
   int _maxFiles = 10;
   int _days = 30;
+
+  /// Off by default. A link that asks for nothing is the simplest
+  /// thing the uploader can be handed, and most are.
+  bool _fieldsOn = false;
 
   /// Off by default, and that default is a decision rather than a
   /// convenience. On, an uploader holding the password learns who you
@@ -383,6 +402,9 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
   void dispose() {
     _controller.dispose();
     _attribution.dispose();
+    for (final c in _fields) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -399,6 +421,15 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
         expiresInDays: _days,
         attributionLabel:
             _attributionOn && attribution.isNotEmpty ? attribution : null,
+        // Blank rows are simply not asked for. The switch can be on
+        // with nothing typed into it, and that has to mean "no
+        // references" rather than a form of empty boxes.
+        fieldLabels: _fieldsOn
+            ? [
+                for (final c in _fields)
+                  if (c.text.trim().isNotEmpty) c.text.trim(),
+              ]
+            : const [],
       ),
     );
   }
@@ -478,6 +509,51 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
                         'How you want to be recognised, e.g. your firm.',
                   ),
                 ),
+              ],
+              // What the sender is asked for alongside the file
+              // (ADR-0041 decision 3). The reason this exists: ten
+              // files arriving for one matter are ten filenames and
+              // nothing else, so the first question about every one of
+              // them is "which client is this?".
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _fieldsOn,
+                onChanged: (v) => setState(() => _fieldsOn = v),
+                title: const Text('Ask for a reference with each file'),
+                // States the limit rather than selling the feature.
+                // "Cannot be searched" is the part an owner would
+                // otherwise discover later and be annoyed by.
+                subtitle: const Text(
+                  'Shown to whoever uploads, and sent back encrypted with '
+                  'the file. They can leave it blank, and it cannot be '
+                  'searched.',
+                ),
+              ),
+              if (_fieldsOn) ...[
+                for (var i = 0; i < _fields.length; i++)
+                  TextField(
+                    controller: _fields[i],
+                    maxLength: dropFieldLabelMaxChars,
+                    decoration: InputDecoration(
+                      labelText: i == 0
+                          ? 'What to ask for'
+                          : 'What to ask for (${i + 1})',
+                      helperText: i == 0
+                          ? 'A short label, e.g. "Matter number".'
+                          : null,
+                    ),
+                  ),
+                if (_fields.length < dropFieldsMax)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: () => setState(
+                        () => _fields.add(TextEditingController()),
+                      ),
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add another'),
+                    ),
+                  ),
               ],
             ],
           ),

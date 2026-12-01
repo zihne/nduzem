@@ -242,6 +242,77 @@ void main() {
     });
   });
 
+  group('the reference-fields parameter', () {
+    // ADR-0041 decision 3. The labels themselves are covered in
+    // drop_fields_test.dart; what matters here is that the link carries
+    // them where the browser will not transmit them, and that it still
+    // works alongside everything else already in the fragment.
+    test('is absent by default', () {
+      final url = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      expect(url, isNot(contains('&f=')));
+    });
+
+    test('rides in the fragment, so the server never receives it', () {
+      // Weaker than the key or the attribution block — a label set is
+      // not a secret — but it describes the firm's workflow, and the
+      // whole reason it is not served from `GET /v1/uploads/{id}` is
+      // that we would then hold it in plaintext.
+      const labels = 'WyJNYXR0ZXIiXQ';
+      final url = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+        fieldsB64: labels,
+      );
+      final parsed = Uri.parse(url);
+      expect(parsed.fragment, endsWith('&f=$labels'));
+      expect(url.split('#').first, isNot(contains(labels)));
+      expect(parsed.query, isEmpty);
+    });
+
+    test('an empty list is treated as no parameter', () {
+      // `encodeDropFieldLabels` returns null for nothing to ask for,
+      // and an empty string must behave the same: a trailing `&f=`
+      // would render an empty form on the uploader's page.
+      for (final empty in <String?>[null, '']) {
+        final url = buildDropUploadUrl(
+          appUrlBase: _app,
+          dropId: 'd-1',
+          dropKeyB64: pub,
+          fieldsB64: empty,
+        );
+        expect(url, isNot(contains('f=')), reason: '$empty');
+      }
+    });
+
+    test('coexists with attribution, and neither moves the key', () {
+      // Both are optional and independent. Appending each after what
+      // was there before keeps two of an owner's links comparable by
+      // eye, which is what makes a mangled one obvious.
+      final plain = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      final both = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+        attrB64: 'QUJD',
+        fieldsB64: 'WyJNYXR0ZXIiXQ',
+      );
+      expect(both, startsWith(plain));
+      final route = Uri.parse(Uri.parse(both).fragment);
+      expect(route.queryParameters['k'], pub.replaceAll('=', ''));
+      expect(route.queryParameters['a'], 'QUJD');
+      expect(route.queryParameters['f'], 'WyJNYXR0ZXIiXQ');
+    });
+  });
+
   group('decodeDropKeyParam', () {
     test('round-trips with the builder', () {
       // The property that matters: whatever the owner's client puts in

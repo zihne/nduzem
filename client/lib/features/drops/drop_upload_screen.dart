@@ -8,11 +8,13 @@ import '../../api/api_client.dart';
 import '../../api/drop_uploads_api.dart';
 import '../../core/external_launcher.dart';
 import '../../crypto/drop_attribution.dart';
+import '../../crypto/envelope.dart';
 import '../../widgets/max_width_content.dart';
 import '../../widgets/nduzem_mark.dart';
 import '../auth/auth_providers.dart';
 import '../transfers/picked_file.dart';
 import '../transfers/web_file_picker.dart';
+import 'drop_fields.dart';
 import 'drop_link.dart';
 import 'drop_upload_service.dart';
 
@@ -37,6 +39,7 @@ class DropUploadScreen extends ConsumerStatefulWidget {
     required this.dropKeyParam,
     required this.versionParam,
     this.attrParam,
+    this.fieldsParam,
   });
 
   final String dropId;
@@ -62,6 +65,15 @@ class DropUploadScreen extends ConsumerStatefulWidget {
   /// which is the point: a link that names the firm in the clear would
   /// hand back the cross-link identifier decision 1 removed.
   final String? attrParam;
+
+  /// The `f` parameter — the reference labels the owner asked to have
+  /// filled in (ADR-0041 decision 3).
+  ///
+  /// Null on most links. Plaintext, unlike [attrParam], because the
+  /// uploader has to be able to see the form before they have typed
+  /// anything; it is still inside the fragment, so the server never
+  /// learns the label set. See `drop_fields.dart`.
+  final String? fieldsParam;
 
   @override
   ConsumerState<DropUploadScreen> createState() => _DropUploadScreenState();
@@ -103,9 +115,25 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
 
   bool _resolvingClaim = false;
 
+  /// The labels this link asks for, decoded once.
+  ///
+  /// Empty for a link that asks for nothing, which is the default, and
+  /// also for a link whose `f` is malformed — `decodeDropFieldLabels`
+  /// answers both the same way, because a mangled parameter must cost
+  /// the form and not the upload.
+  List<String> _labels = const [];
+
+  /// One controller per label, in the same order. Built once in
+  /// [initState] so that typing into the form does not rebuild it.
+  List<TextEditingController> _fieldControllers = const [];
+
   @override
   void initState() {
     super.initState();
+    _labels = decodeDropFieldLabels(widget.fieldsParam);
+    _fieldControllers = [
+      for (var i = 0; i < _labels.length; i++) TextEditingController(),
+    ];
     // The Send button's enabled state is derived from `_password.text`,
     // and a TextEditingController rebuilds nothing on its own. Without
     // this, typing the password AFTER choosing the file left Send
@@ -204,7 +232,35 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   void dispose() {
     _password.removeListener(_onPasswordChanged);
     _password.dispose();
+    for (final c in _fieldControllers) {
+      c.dispose();
+    }
     super.dispose();
+  }
+
+  /// What the uploader typed into the reference fields, ready for the
+  /// envelope.
+  ///
+  /// Blanks are dropped rather than sent empty: nothing here is
+  /// mandatory (see `drop_fields.dart`), and an empty value in the
+  /// header would make the owner's screen show a label with nothing
+  /// against it, which reads as a failure rather than as a blank.
+  ///
+  /// Sanitised on the way out as well as on the way in. The owner's
+  /// screen sanitises what it renders too — this is the belt, that is
+  /// the braces, and the cost of either being missing is text from a
+  /// stranger laid out on somebody's screen.
+  List<HeaderField> _collectFields() {
+    final out = <HeaderField>[];
+    for (var i = 0; i < _labels.length; i++) {
+      final value = sanitiseFieldText(
+        _fieldControllers[i].text,
+        maxChars: dropFieldValueMaxChars,
+      );
+      if (value.isEmpty) continue;
+      out.add(HeaderField(label: _labels[i], value: value));
+    }
+    return out;
   }
 
   /// The per-drop X25519 public key, lifted out of `?k=`.
@@ -277,6 +333,12 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
     // link fills part-way through — the server is authoritative — but
     // this stops ten files costing ten info calls against a bucket of
     // ten.
+    // Collected once, before the run, and attached to every file. The
+    // form describes the submission, not a file, and re-reading the
+    // controllers per file would also pick up an edit made while an
+    // upload was in flight.
+    final fields = _collectFields();
+
     DropUploadInfo? batchInfo;
     try {
       final svc = await ref.read(dropUploadServiceProvider.future);
@@ -321,6 +383,7 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
           password: _password.text.trim(),
           source: _files[i].source,
           dropKey: key,
+          requestedFields: fields,
           // One info call for the whole submission. Fetched fresh at
           // the start of the run below, so it still reflects a link
           // that was open when the user pressed Send.
@@ -507,6 +570,14 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
           if (_claim != null) ...[
             const SizedBox(height: 16),
             _AttributionNote(label: _claim!.label),
+          ],
+          if (_labels.isNotEmpty) ...[
+            const SizedBox(height: 24),
+            _ReferenceFields(
+              labels: _labels,
+              controllers: _fieldControllers,
+              enabled: !_busy,
+            ),
           ],
           const SizedBox(height: 20),
           OutlinedButton.icon(
@@ -772,6 +843,75 @@ class _AttributionNote extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// The references the owner asked for (ADR-0041 decision 3).
+///
+/// **THE CAPTION IS NOT DECORATION.** Every label on this card is text
+/// an owner wrote, rendered on a page carrying our name, to someone who
+/// arrived from an email and has usually never heard of us. Anyone can
+/// register, create a drop and label a field "Confirm your email
+/// password", and without the caption this page would be the most
+/// convincing phishing form they could ask for. So the card says who
+/// asked, and says plainly that a password is never one of the answers.
+/// The labels themselves are capped and stripped of anything that
+/// could restyle or reorder the line (`sanitiseFieldText`).
+///
+/// Nothing here is required, and the Send button does not wait for it.
+/// A client who does not know their own matter number must still be
+/// able to send the document — the alternative is that they go back to
+/// attaching it to an email, which is the thing this product exists to
+/// replace.
+class _ReferenceFields extends StatelessWidget {
+  const _ReferenceFields({
+    required this.labels,
+    required this.controllers,
+    required this.enabled,
+  });
+
+  final List<String> labels;
+  final List<TextEditingController> controllers;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Theme.of(context).textTheme;
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('What is this for?', style: text.titleSmall),
+        const SizedBox(height: 4),
+        Text(
+          'The person who asked you for this file would like these '
+          'details, so they can tell which file is which. You can leave '
+          'any of them blank. None of them is a password, and this page '
+          'will never ask you for one of yours.',
+          style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+        ),
+        const SizedBox(height: 8),
+        for (var i = 0; i < labels.length; i++)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: TextField(
+              controller: controllers[i],
+              enabled: enabled,
+              maxLength: dropFieldValueMaxChars,
+              // The counter under every field turns four short inputs
+              // into a wall of "0/120". The cap still applies.
+              buildCounter: (
+                _, {
+                required int currentLength,
+                required bool isFocused,
+                required int? maxLength,
+              }) =>
+                  null,
+              decoration: InputDecoration(labelText: labels[i]),
+            ),
+          ),
+      ],
     );
   }
 }

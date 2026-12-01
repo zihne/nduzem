@@ -13,11 +13,29 @@ import 'package:nduzem/crypto/file_crypto.dart';
 import 'package:nduzem/crypto/keys.dart';
 import 'package:nduzem/crypto/plaintext_source.dart';
 import 'package:nduzem/crypto/sealed_box.dart';
+import 'package:nduzem/crypto/suite.dart';
+import 'package:nduzem/crypto/suite_keys.dart';
 import 'package:nduzem/features/drops/drop_upload_service.dart';
 
 import '../../crypto/sodium_test_support.dart';
 
 class _FakeApi extends Mock implements DropUploadsApi {}
+
+/// A filename too long to fit in any header. Not a file anyone has;
+/// it exists to prove the size check happens before an upload slot is
+/// spent rather than after the bytes have moved.
+class _LongNameSource implements PlaintextSource {
+  _LongNameSource(this.bytes);
+  final List<int> bytes;
+  @override
+  int get lengthBytes => bytes.length;
+  @override
+  String get filename => '${'x' * 5000}.pdf';
+  @override
+  String? get mimeType => 'application/pdf';
+  @override
+  Stream<List<int>> openRead() => Stream<List<int>>.value(bytes);
+}
 
 /// Bytes in memory. `openRead()` must be re-callable per ADR-0013, and
 /// a list-backed stream is.
@@ -417,6 +435,291 @@ void main() async {
             byteCount: any(named: 'byteCount'),
           ),
         );
+      });
+
+      group('the references the link asked for (ADR-0041 decision 3)', () {
+        /// Capture `enc_header` from a commit.
+        void captureHeader(_FakeApi api, void Function(String) sink) {
+          when(
+            () => api.commit(
+              dropId: any(named: 'dropId'),
+              password: any(named: 'password'),
+              transferId: any(named: 'transferId'),
+              blobSha256Hex: any(named: 'blobSha256Hex'),
+              encHeaderB64: any(named: 'encHeaderB64'),
+              signatureB64: any(named: 'signatureB64'),
+              wrappedKeyB64: any(named: 'wrappedKeyB64'),
+              senderIdentityPubB64: any(named: 'senderIdentityPubB64'),
+              senderSigningPubB64: any(named: 'senderSigningPubB64'),
+              cryptoSuite: any(named: 'cryptoSuite'),
+            ),
+          ).thenAnswer((inv) async {
+            sink(
+              inv.namedArguments[const Symbol('encHeaderB64')] as String,
+            );
+            return 1;
+          });
+        }
+
+        test('reach the owner inside the envelope, and nobody else',
+            () async {
+          // End to end for the feature: what the uploader typed is
+          // recoverable by the owner's private key and by nothing the
+          // server holds. The reference names a real client, so it is
+          // exactly as sensitive as the document it describes.
+          final api = _FakeApi();
+          stubOpen(api);
+          String? headerB64;
+          captureHeader(api, (v) => headerB64 = v);
+          String? wrappedB64;
+          when(
+            () => api.commit(
+              dropId: any(named: 'dropId'),
+              password: any(named: 'password'),
+              transferId: any(named: 'transferId'),
+              blobSha256Hex: any(named: 'blobSha256Hex'),
+              encHeaderB64: any(named: 'encHeaderB64'),
+              signatureB64: any(named: 'signatureB64'),
+              wrappedKeyB64: any(named: 'wrappedKeyB64'),
+              senderIdentityPubB64: any(named: 'senderIdentityPubB64'),
+              senderSigningPubB64: any(named: 'senderSigningPubB64'),
+              cryptoSuite: any(named: 'cryptoSuite'),
+            ),
+          ).thenAnswer((inv) async {
+            headerB64 =
+                inv.namedArguments[const Symbol('encHeaderB64')] as String;
+            wrappedB64 =
+                inv.namedArguments[const Symbol('wrappedKeyB64')] as String;
+            return 1;
+          });
+
+          await build(api).upload(
+            dropId: 'd-1',
+            password: 'pw',
+            source: _MemorySource(List<int>.filled(512, 3)),
+            dropKey: owner.identityPublic,
+            requestedFields: const [
+              HeaderField(label: 'Matter number', value: 'WILSON-2231'),
+              HeaderField(label: 'Client', value: 'Mrs A. Wilson'),
+            ],
+          );
+
+          // The server's view: an opaque blob with no trace of either.
+          expect(headerB64, isNotNull);
+          expect(headerB64!, isNot(contains('WILSON')));
+          expect(
+            utf8.decode(base64Decode(headerB64!), allowMalformed: true),
+            isNot(contains('Wilson')),
+          );
+
+          // The owner's view, through the key only they hold.
+          final fileKey = SealedBox(sodium).sealOpen(
+            ciphertext: base64Decode(wrappedB64!),
+            recipientIdentityPublic: owner.identityPublic,
+            recipientIdentityPrivate: owner.identityPrivate,
+          );
+          final meta = envelope.openEncHeader(
+            encHeader: base64Decode(headerB64!),
+            fileKey: SuiteKeys.derive(
+              sodium,
+              fileKey,
+              CryptoSuite.classical,
+            ).headerKey,
+          );
+          expect(meta.filename, 'passport.pdf');
+          expect(
+            meta.fields.map((f) => '${f.label}=${f.value}'),
+            ['Matter number=WILSON-2231', 'Client=Mrs A. Wilson'],
+          );
+        });
+
+        test('do not change how many bytes the server sees', () async {
+          // The padding, asserted where it actually matters: at the
+          // commit, on the value the server stores. Two uploads of the
+          // same file with different references are the same size.
+          final api = _FakeApi();
+          stubOpen(api);
+          final headers = <String>[];
+          captureHeader(api, headers.add);
+
+          for (final fields in [
+            const <HeaderField>[],
+            const [HeaderField(label: 'Matter number', value: 'A-1')],
+            const [
+              HeaderField(
+                label: 'Matter number',
+                value: 'A very much longer reference indeed, 2026 edition',
+              ),
+              HeaderField(label: 'Client', value: 'Someone else entirely'),
+            ],
+          ]) {
+            await build(api).upload(
+              dropId: 'd-1',
+              password: 'pw',
+              source: _MemorySource(List<int>.filled(512, 3)),
+              dropKey: owner.identityPublic,
+              requestedFields: fields,
+            );
+          }
+
+          expect(headers, hasLength(3));
+          final lengths =
+              headers.map((h) => base64Decode(h).length).toSet();
+          expect(
+            lengths,
+            hasLength(1),
+            reason: 'enc_header length must not depend on what was typed '
+                'into it — the server stores it and can measure it',
+          );
+        });
+
+        test('are absent by default, so no other path is affected',
+            () async {
+          // The negative control. Every other caller of `upload` passes
+          // no fields, and must produce a header with none.
+          final api = _FakeApi();
+          stubOpen(api);
+          String? headerB64;
+          String? wrappedB64;
+          when(
+            () => api.commit(
+              dropId: any(named: 'dropId'),
+              password: any(named: 'password'),
+              transferId: any(named: 'transferId'),
+              blobSha256Hex: any(named: 'blobSha256Hex'),
+              encHeaderB64: any(named: 'encHeaderB64'),
+              signatureB64: any(named: 'signatureB64'),
+              wrappedKeyB64: any(named: 'wrappedKeyB64'),
+              senderIdentityPubB64: any(named: 'senderIdentityPubB64'),
+              senderSigningPubB64: any(named: 'senderSigningPubB64'),
+              cryptoSuite: any(named: 'cryptoSuite'),
+            ),
+          ).thenAnswer((inv) async {
+            headerB64 =
+                inv.namedArguments[const Symbol('encHeaderB64')] as String;
+            wrappedB64 =
+                inv.namedArguments[const Symbol('wrappedKeyB64')] as String;
+            return 1;
+          });
+
+          await build(api).upload(
+            dropId: 'd-1',
+            password: 'pw',
+            source: _MemorySource(List<int>.filled(512, 3)),
+            dropKey: owner.identityPublic,
+          );
+
+          final fileKey = SealedBox(sodium).sealOpen(
+            ciphertext: base64Decode(wrappedB64!),
+            recipientIdentityPublic: owner.identityPublic,
+            recipientIdentityPrivate: owner.identityPrivate,
+          );
+          final meta = envelope.openEncHeader(
+            encHeader: base64Decode(headerB64!),
+            fileKey: SuiteKeys.derive(
+              sodium,
+              fileKey,
+              CryptoSuite.classical,
+            ).headerKey,
+          );
+          expect(meta.filename, 'passport.pdf');
+          expect(meta.fields, isEmpty);
+        });
+      });
+
+      group('a header that will not fit', () {
+        test('sends the file without the references rather than failing',
+            () async {
+          // The references are a convenience; the document is the job.
+          // These values are past anything the UI permits — a
+          // hand-built link, or a cap raised without re-checking the
+          // budget — and the right outcome is a delivered file with no
+          // references, not a refused upload.
+          final api = _FakeApi();
+          stubOpen(api);
+          String? headerB64;
+          String? wrappedB64;
+          when(
+            () => api.commit(
+              dropId: any(named: 'dropId'),
+              password: any(named: 'password'),
+              transferId: any(named: 'transferId'),
+              blobSha256Hex: any(named: 'blobSha256Hex'),
+              encHeaderB64: any(named: 'encHeaderB64'),
+              signatureB64: any(named: 'signatureB64'),
+              wrappedKeyB64: any(named: 'wrappedKeyB64'),
+              senderIdentityPubB64: any(named: 'senderIdentityPubB64'),
+              senderSigningPubB64: any(named: 'senderSigningPubB64'),
+              cryptoSuite: any(named: 'cryptoSuite'),
+            ),
+          ).thenAnswer((inv) async {
+            headerB64 =
+                inv.namedArguments[const Symbol('encHeaderB64')] as String;
+            wrappedB64 =
+                inv.namedArguments[const Symbol('wrappedKeyB64')] as String;
+            return 1;
+          });
+
+          final out = await build(api).upload(
+            dropId: 'd-1',
+            password: 'pw',
+            source: _MemorySource(List<int>.filled(512, 3)),
+            dropKey: owner.identityPublic,
+            requestedFields: [
+              for (var i = 0; i < 4; i++)
+                HeaderField(label: 'Field $i', value: 'x' * 2000),
+            ],
+          );
+
+          expect(out.transferId, 't-1');
+          final fileKey = SealedBox(sodium).sealOpen(
+            ciphertext: base64Decode(wrappedB64!),
+            recipientIdentityPublic: owner.identityPublic,
+            recipientIdentityPrivate: owner.identityPrivate,
+          );
+          final meta = envelope.openEncHeader(
+            encHeader: base64Decode(headerB64!),
+            fileKey: SuiteKeys.derive(
+              sodium,
+              fileKey,
+              CryptoSuite.classical,
+            ).headerKey,
+          );
+          expect(meta.filename, 'passport.pdf');
+          expect(
+            meta.fields,
+            isEmpty,
+            reason: 'the references had to go; the file did not',
+          );
+        });
+
+        test('an impossible filename fails before a slot is spent',
+            () async {
+          // The check is before `/initiate` on purpose. The header is
+          // not built until the ciphertext has been streamed and
+          // hashed, so without it this throws at the END of the
+          // upload — one of the owner's slots consumed, the file
+          // already in storage, and nothing the uploader can do.
+          final api = _FakeApi();
+          stubOpen(api);
+
+          await expectLater(
+            build(api).upload(
+              dropId: 'd-1',
+              password: 'pw',
+              source: _LongNameSource(List<int>.filled(64, 1)),
+              dropKey: owner.identityPublic,
+            ),
+            throwsA(isA<ArgumentError>()),
+          );
+          verifyNever(
+            () => api.initiate(
+              dropId: any(named: 'dropId'),
+              password: any(named: 'password'),
+              byteCount: any(named: 'byteCount'),
+            ),
+          );
+        });
       });
 
       test('refuses to seal to an empty owner key', () async {

@@ -123,6 +123,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           // the drop password, so it reaches the screen as an opaque
           // string and stays opaque until the uploader types one.
           attrParam: state.uri.queryParameters['a'],
+          // The reference labels the owner asked for, if any
+          // (ADR-0041 decision 3). Plaintext, unlike `a`, because the
+          // uploader has to see the form before they have typed
+          // anything — and it is in the fragment, so the server still
+          // never learns the firm's workflow.
+          fieldsParam: state.uri.queryParameters['f'],
         ),
       ),
       GoRoute(

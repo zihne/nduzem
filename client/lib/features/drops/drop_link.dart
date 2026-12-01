@@ -72,7 +72,7 @@ import 'dart:typed_data';
 const int dropFragmentVersion = 2;
 
 /// Build `https://<host>/#/drop/<id>?v=2&k=<per-drop public key>`,
-/// optionally with `&a=<attribution block>`.
+/// optionally with `&a=<attribution block>` and `&f=<field labels>`.
 ///
 /// [dropKeyB64] must be the public half of the keypair derived for this
 /// drop by `DropKeys.derive` — never the owner's `identity_pub`, which
@@ -84,6 +84,14 @@ const int dropFragmentVersion = 2;
 /// anyone else. Omitted means attribution is off, which is the default:
 /// a link with no `a` is not a degraded link, it is the anonymous one.
 ///
+/// [fieldsB64] is the optional list of reference labels the owner wants
+/// filled in, from `encodeDropFieldLabels` (ADR-0041 decision 3). It
+/// rides in the fragment rather than coming from `GET /v1/uploads/{id}`
+/// so that the label set — which describes the firm's workflow — never
+/// reaches us. Unlike [attrB64] it is not encrypted: see
+/// `drop_fields.dart` for why that is the right trade for a form the
+/// uploader has to be able to see before they have typed anything.
+///
 /// [appUrlBase] is where the WEB APP is served (`app.nduzem.com`), not
 /// `AppConfig.appUrlBase`. The share host is the bare marketing
 /// domain on purpose, and a drop link pointing there resolves to the
@@ -93,6 +101,7 @@ String buildDropUploadUrl({
   required String dropId,
   required String dropKeyB64,
   String? attrB64,
+  String? fieldsB64,
 }) {
   if (dropId.isEmpty) {
     throw ArgumentError.value(dropId, 'dropId', 'must not be empty');
@@ -118,12 +127,15 @@ String buildDropUploadUrl({
       : appUrlBase.path;
   final origin = appUrlBase.replace(path: trimmed).toString();
   final base = '$origin/#/drop/$dropId?v=$dropFragmentVersion&k=$k';
-  // `seal` already emits base64url without padding, so there is nothing
-  // to percent-encode. Appended last so the key's position in the link
-  // does not move when attribution is switched on, which keeps the two
-  // links visually comparable when someone is debugging one.
-  if (attrB64 == null || attrB64.isEmpty) return base;
-  return '$base&a=$attrB64';
+  // `seal` and `encodeDropFieldLabels` both emit base64url without
+  // padding, so there is nothing to percent-encode. Each is appended
+  // after the parameters that were there before it, so switching one on
+  // does not move the others — which keeps two of an owner's links
+  // visually comparable when somebody is debugging one.
+  var url = base;
+  if (attrB64 != null && attrB64.isNotEmpty) url = '$url&a=$attrB64';
+  if (fieldsB64 != null && fieldsB64.isNotEmpty) url = '$url&f=$fieldsB64';
+  return url;
 }
 
 /// Recover the per-drop X25519 public key from the `k` parameter of a

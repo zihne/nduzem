@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../api/drops_api.dart';
+import '../../crypto/envelope.dart';
 import '../../widgets/max_width_content.dart';
+import 'drop_fields.dart';
 import '../auth/auth_providers.dart';
 
 /// What has arrived through one upload link (ADR-0040 phase 4c).
@@ -31,10 +33,15 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
   DropArrivals? _data;
   String? _error;
 
-  /// transfer_id -> filename, decrypted on this device. Absent means we
-  /// could not open the envelope (keys from another device, say), and
-  /// the row falls back to showing its size.
-  final Map<String, String> _names = {};
+  /// transfer_id -> the envelope opened on this device. Absent means we
+  /// could not open it (keys from another device, say), and the row
+  /// falls back to showing its size.
+  ///
+  /// The whole header rather than just the filename, because since
+  /// ADR-0041 decision 3 it also carries the references the uploader
+  /// filled in — which is the answer to "which client is this?" and
+  /// the reason the feature exists.
+  final Map<String, DecryptedHeader> _headers = {};
 
   @override
   void initState() {
@@ -60,7 +67,14 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
   /// cannot do it and is not asked to. It happens after the list is
   /// already on screen so a slow keystore never delays the view.
   Future<void> _resolveNames(DropArrivals data) async {
-    final session = ref.read(authSessionProvider).valueOrNull;
+    // Awaited rather than read for its current value. `.valueOrNull` is
+    // null while the session is still resolving, and this runs
+    // immediately after the list request returns — so on any cold open
+    // that loses the race, every row would fall back to "File" with no
+    // error anywhere. The router happens to resolve the session before
+    // this route builds, which is why it has not been seen; that is a
+    // property of the redirect, not of this screen.
+    final session = await ref.read(authSessionProvider.future);
     if (session == null) return;
     final peek = await ref.read(envelopePeekProvider.future);
     for (final a in data.items) {
@@ -76,7 +90,7 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
         dropId: widget.dropId,
       );
       if (header != null && mounted) {
-        setState(() => _names[a.transferId] = header.filename);
+        setState(() => _headers[a.transferId] = header);
       }
     }
   }
@@ -140,6 +154,39 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
     if (left.inHours < 1) return 'Goes in under an hour';
     if (left.inHours < 24) return 'Goes in ${left.inHours} hours';
     return 'Goes in ${left.inDays} days';
+  }
+
+  /// The references the uploader filled in, as rendered lines.
+  ///
+  /// **Sanitised, because this is a stranger's text on the owner's
+  /// screen.** The uploader's page caps and strips what it sends, but
+  /// nothing stops someone POSTing a header built by hand, and the
+  /// header is authenticated under `K_file` rather than vouched for by
+  /// anyone — it proves the sender knew the key, not that they used our
+  /// client. So the value is cleaned again here, where it is displayed.
+  ///
+  /// Labels are shown as the uploader returned them rather than looked
+  /// up locally: this device may never have seen the link, and the
+  /// label is in the envelope precisely so that it does not have to
+  /// have.
+  List<Widget> _references(String transferId, TextTheme text) {
+    final fields = _headers[transferId]?.fields ?? const <HeaderField>[];
+    if (fields.isEmpty) return const [];
+    return [
+      // Bounded, because the count is not. A link can only ask for
+      // `dropFieldsMax` references, but `enc_header` is written by the
+      // uploader, and a hand-built one carrying fifty of them would
+      // make a single row fill the screen and push every other arrival
+      // out of view. Whoever held the password is someone the owner
+      // chose, so this is untidiness rather than an attack — but the
+      // list has to stay readable either way.
+      for (final f in fields.take(dropFieldsMax))
+        Text(
+          '${sanitiseFieldText(f.label, maxChars: dropFieldLabelMaxChars)}: '
+          '${sanitiseFieldText(f.value, maxChars: dropFieldValueMaxChars)}',
+          style: text.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+        ),
+    ];
   }
 
   @override
@@ -252,15 +299,27 @@ class _DropArrivalsScreenState extends ConsumerState<DropArrivalsScreen> {
                               // than inventing a name.
                               title: Text(
                                 [
-                                  _names[a.transferId] ?? 'File',
+                                  _headers[a.transferId]?.filename ?? 'File',
                                   _bytes(a.byteCount),
                                   if (!a.collectable) 'no longer available',
                                 ].join(' · '),
                               ),
-                              subtitle: Text(
-                                a.collectable
-                                    ? _expiry(a.expiresAt)
-                                    : 'Arrived ${a.createdAt.toLocal()}',
+                              subtitle: Column(
+                                crossAxisAlignment:
+                                    CrossAxisAlignment.start,
+                                children: [
+                                  // Above the expiry, not below it: the
+                                  // reference is what this row is
+                                  // identified BY, and the expiry is a
+                                  // fact about it.
+                                  ..._references(a.transferId, text),
+                                  Text(
+                                    a.collectable
+                                        ? _expiry(a.expiresAt)
+                                        : 'Arrived '
+                                            '${a.createdAt.toLocal()}',
+                                  ),
+                                ],
                               ),
                               trailing: a.collectable
                                   ? const Icon(Icons.chevron_right)
