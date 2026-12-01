@@ -118,6 +118,11 @@ final routerProvider = Provider<GoRouter>((ref) {
           dropId: state.pathParameters['dropId'] ?? '',
           dropKeyParam: state.uri.queryParameters['k'],
           versionParam: state.uri.queryParameters['v'],
+          // Absent on most links: attribution is off by default
+          // (ADR-0041 decision 2). Present, it is only readable with
+          // the drop password, so it reaches the screen as an opaque
+          // string and stays opaque until the uploader types one.
+          attrParam: state.uri.queryParameters['a'],
         ),
       ),
       GoRoute(

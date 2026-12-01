@@ -351,7 +351,6 @@ class _LateBoundTokenSource implements TokenSource {
   Future<String?> refreshAccessToken() => _resolveRepo().refreshAccessToken();
 }
 
-
 /// Whether this account has an encrypted key backup.
 ///
 /// Watched by the home screen so it can prompt when there is none. A
