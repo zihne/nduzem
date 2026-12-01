@@ -83,11 +83,20 @@ class DropUploadService {
   /// Still fetched when absent: a single-file caller should not have to
   /// know to pass it, and the check has to happen before `/initiate`
   /// spends one of the owner's slots.
+  ///
+  /// [requestedFields] are the references the link asked for and the
+  /// uploader
+  /// filled in (ADR-0041 decision 3). They go inside `enc_header`,
+  /// sealed under `K_file`, so they are as unreadable to us as the
+  /// filename is — and they are attached to **every file in the
+  /// submission**, because the uploader fills the form once and the
+  /// references describe the submission rather than any one file.
   Future<DropUploadResult> upload({
     required String dropId,
     required String password,
     required PlaintextSource source,
     required Uint8List dropKey,
+    List<HeaderField> requestedFields = const [],
     DropUploadInfo? knownInfo,
     void Function(DropUploadPhase phase, int done, int total)? onProgress,
   }) async {
@@ -113,6 +122,41 @@ class DropUploadService {
       throw DropFileTooLargeException(
         fileBytes: source.lengthBytes,
         maxBytes: info.maxBytes,
+      );
+    }
+
+    // Can the envelope hold the references at all? Asked HERE, before
+    // `/initiate`, because the header is not built until the ciphertext
+    // has been streamed and hashed — so without this check an
+    // over-budget header throws at the very end, with one of the
+    // owner's slots already spent and the file already in storage.
+    //
+    // And it degrades rather than refuses. The references are a
+    // convenience; the document is the job. An uploader who has filled
+    // in a long reference for a file with a long name should not be
+    // told their document cannot be sent.
+    var fields = requestedFields;
+    if (fields.isNotEmpty &&
+        !_envelope.headerFits(
+          filename: source.filename,
+          mime: source.mimeType,
+          plaintextLength: source.lengthBytes,
+          fields: fields,
+        )) {
+      fields = const [];
+    }
+    if (!_envelope.headerFits(
+      filename: source.filename,
+      mime: source.mimeType,
+      plaintextLength: source.lengthBytes,
+    )) {
+      // Nothing left to drop. Only an absurd filename reaches this —
+      // thousands of bytes of it — and failing before `/initiate`
+      // costs nobody a slot.
+      throw ArgumentError.value(
+        source.filename,
+        'filename',
+        'is too long to fit in the encrypted header',
       );
     }
 
@@ -169,6 +213,7 @@ class DropUploadService {
       plaintextLength: source.lengthBytes,
       blobSha256Hex: summary.blobSha256Hex,
       fileKey: suiteKeys.headerKey,
+      fields: fields,
     );
     final signature = _envelope.signBlobSha256(
       blobSha256Hex: summary.blobSha256Hex,
