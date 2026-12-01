@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../api/api_client.dart';
 import '../../api/drop_uploads_api.dart';
 import '../../core/external_launcher.dart';
+import '../../crypto/drop_attribution.dart';
 import '../../widgets/max_width_content.dart';
 import '../../widgets/nduzem_mark.dart';
 import '../auth/auth_providers.dart';
@@ -35,6 +36,7 @@ class DropUploadScreen extends ConsumerStatefulWidget {
     required this.dropId,
     required this.dropKeyParam,
     required this.versionParam,
+    this.attrParam,
   });
 
   final String dropId;
@@ -51,6 +53,15 @@ class DropUploadScreen extends ConsumerStatefulWidget {
   /// in. Absent means v1, which this build refuses rather than
   /// honouring; see [DropLinkVersion.legacy].
   final String? versionParam;
+
+  /// The `a` parameter — the owner's attribution block, encrypted under
+  /// the drop password (ADR-0041 decision 2).
+  ///
+  /// Null on most links, because attribution is off by default. When
+  /// present it is unreadable until the uploader types the password,
+  /// which is the point: a link that names the firm in the clear would
+  /// hand back the cross-link identifier decision 1 removed.
+  final String? attrParam;
 
   @override
   ConsumerState<DropUploadScreen> createState() => _DropUploadScreenState();
@@ -78,6 +89,20 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   bool? _open;
   int _maxBytes = 0;
 
+  /// The owner's attribution, once a typed password has opened it.
+  ///
+  /// Null covers both "this link has no attribution" and "the password
+  /// typed so far does not open it", and the page renders the same
+  /// nothing for both. Separating them would turn the page into an
+  /// oracle that tells a link-holder when a guess was right.
+  DropAttributionClaim? _claim;
+
+  /// The password [_claim] was computed from, so a rebuild does not
+  /// redo the derivation for an unchanged field.
+  String? _claimPassword;
+
+  bool _resolvingClaim = false;
+
   @override
   void initState() {
     super.initState();
@@ -100,7 +125,79 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   }
 
   void _onPasswordChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    _scheduleClaim();
+  }
+
+  /// Try the attribution block as the uploader types.
+  ///
+  /// Attempted on every change rather than debounced: the derivation is
+  /// a single keyed BLAKE2b, microseconds, because the block's
+  /// resistance to offline attack comes from the password's ~119 bits
+  /// and not from a slow KDF (see `drop_attribution.dart`). The cache
+  /// on [_claimPassword] is there to avoid redundant work on rebuilds,
+  /// not to make the cost bearable.
+  void _scheduleClaim() {
+    if (widget.attrParam == null || widget.attrParam!.isEmpty) return;
+    final typed = _password.text.trim();
+    if (typed.isEmpty) {
+      if (_claim != null || _claimPassword != null) {
+        setState(() {
+          _claim = null;
+          _claimPassword = null;
+        });
+      }
+      return;
+    }
+    if (typed == _claimPassword) return;
+    _resolveClaim(typed);
+  }
+
+  Future<void> _resolveClaim(String typed) async {
+    // Single-flight, but NOT fire-and-forget. Dropping an overlapping
+    // attempt outright would lose the last keystroke of a fast typist
+    // and leave the name permanently absent for a password that is
+    // actually correct — the one failure mode that looks exactly like a
+    // wrong password. Whoever is already running re-checks the field on
+    // the way out instead.
+    if (_resolvingClaim) return;
+    final key = _dropKey;
+    if (key == null) return;
+    _resolvingClaim = true;
+    try {
+      final sodium = await ref.read(sodiumProvider.future);
+      final claim = DropAttribution(sodium).open(
+        encAttr: widget.attrParam,
+        dropPublicKey: key,
+        dropId: widget.dropId,
+        password: typed,
+      );
+      if (!mounted) return;
+      setState(() {
+        _claim = claim;
+        _claimPassword = typed;
+      });
+    } on Object {
+      // Any failure in the attribution path must not take the upload
+      // down with it: the page's actual job is to encrypt a file to
+      // `k`, which needs none of this. Fall back to not naming the
+      // owner, which is what a link without a block shows anyway.
+      if (!mounted) return;
+      setState(() {
+        _claim = null;
+        _claimPassword = typed;
+      });
+    } finally {
+      _resolvingClaim = false;
+      // The field may have moved on while this was in flight. Safe from
+      // recursion because `_scheduleClaim` returns early once
+      // `_claimPassword` matches the field, and every pass through here
+      // sets it to the value it just resolved.
+      if (mounted && _password.text.trim() != _claimPassword) {
+        _scheduleClaim();
+      }
+    }
   }
 
   @override
@@ -118,8 +215,7 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   Uint8List? get _dropKey => decodeDropKeyParam(widget.dropKeyParam);
 
   /// Which fragment format this link claims to be.
-  DropLinkVersion get _version =>
-      classifyDropLinkVersion(widget.versionParam);
+  DropLinkVersion get _version => classifyDropLinkVersion(widget.versionParam);
 
   Future<void> _loadInfo() async {
     try {
@@ -408,6 +504,10 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
               helperText: 'Sent to you separately from the link.',
             ),
           ),
+          if (_claim != null) ...[
+            const SizedBox(height: 16),
+            _AttributionNote(label: _claim!.label),
+          ],
           const SizedBox(height: 20),
           OutlinedButton.icon(
             onPressed: _busy ? null : _pick,
@@ -474,9 +574,7 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
                       : '${_files.length} files ready. They will be sent '
                           'one after another when you press Send.',
               style: text.bodySmall?.copyWith(
-                color: _tooMany
-                    ? Theme.of(context).colorScheme.error
-                    : null,
+                color: _tooMany ? Theme.of(context).colorScheme.error : null,
               ),
             ),
           ],
@@ -591,14 +689,86 @@ class _WhatIsThis extends ConsumerWidget {
               // The three origins again.
               final uri = ref.read(appConfigProvider).shareUrlBase;
               final result = await launchExternalUri(uri);
-              if (result == ExternalLaunchResult.noHandler &&
-                  context.mounted) {
+              if (result == ExternalLaunchResult.noHandler && context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(content: Text('Open this in a browser: $uri')),
                 );
               }
             },
             child: const Text('What is Nduzem?'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Who made this link, when the link says so and the password opens it
+/// (ADR-0041 decision 2).
+///
+/// **THE WORDING HERE IS THE FEATURE.** What the block proves is that
+/// whoever created the drop also controls the channel that delivered
+/// the password. It is not an identity check: the signing key came from
+/// inside the block itself, with no independent root to check it
+/// against. So this says "created by the party who gave you the
+/// password" and never "verified".
+///
+/// That is not pedantry. An uploader who reads "verified" will hand
+/// over a passport on the strength of it, and the page would have
+/// earned none of that trust — the name is only as good as the password
+/// channel, which the uploader is in a far better position to judge
+/// than we are. Hence no tick, no shield, and no green: a neutral
+/// surface and a plain sentence.
+class _AttributionNote extends StatelessWidget {
+  const _AttributionNote({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Not a tick and not a shield. Both read as "we checked this",
+          // and we did not.
+          Icon(Icons.info_outline, size: 20, color: scheme.onSurfaceVariant),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text.rich(
+                  TextSpan(
+                    style: text.bodyMedium,
+                    children: [
+                      const TextSpan(text: 'This link was created by '),
+                      TextSpan(
+                        text: label,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const TextSpan(text: '.'),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'That name was unlocked by the password you were given, '
+                  'so it tells you the link came from whoever sent you '
+                  'that password. It is not a check of who they are.',
+                  style: text.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
           ),
         ],
       ),

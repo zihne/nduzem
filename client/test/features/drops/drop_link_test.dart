@@ -172,6 +172,76 @@ void main() {
     });
   });
 
+  group('the attribution parameter', () {
+    // ADR-0041 decision 2. The block itself is tested in
+    // test/crypto/drop_attribution_test.dart; what matters here is
+    // only that the link carries it, and carries it where the browser
+    // will not transmit it.
+    test('is absent by default, because attribution is off by default', () {
+      final url = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      expect(url, isNot(contains('&a=')));
+      // And the link is still a complete, usable v2 link. An anonymous
+      // link is the normal case, not a degraded one.
+      expect(
+        Uri.parse(url).fragment,
+        '/drop/d-1?v=2&k=${pub.replaceAll('=', '')}',
+      );
+    });
+
+    test('rides in the fragment, so the server never receives it', () {
+      const block = 'c29tZS1vcGFxdWUtYmxvY2s';
+      final url = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+        attrB64: block,
+      );
+      final parsed = Uri.parse(url);
+
+      expect(parsed.fragment, endsWith('&a=$block'));
+      // The same property the key relies on, asserted separately
+      // because the block is the thing that names the owner: if it
+      // ever moved ahead of the '#', the server would learn which firm
+      // created the drop and decision 1 would be undone by decision 2.
+      expect(url.split('#').first, isNot(contains(block)));
+      expect(parsed.query, isEmpty);
+    });
+
+    test('an empty block is treated as no block, not as `a=`', () {
+      // A trailing `&a=` would make a link that claims attribution and
+      // carries none, which the uploader page would then keep trying
+      // and failing to open on every keystroke.
+      final url = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+        attrB64: '',
+      );
+      expect(url, isNot(contains('a=')));
+    });
+
+    test('leaves the key parameter where it was', () {
+      // Appended last on purpose: an owner comparing two of their links
+      // should see the same prefix.
+      final without = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+      );
+      final with_ = buildDropUploadUrl(
+        appUrlBase: _app,
+        dropId: 'd-1',
+        dropKeyB64: pub,
+        attrB64: 'QUJD',
+      );
+      expect(with_, startsWith(without));
+    });
+  });
+
   group('decodeDropKeyParam', () {
     test('round-trips with the builder', () {
       // The property that matters: whatever the owner's client puts in
@@ -199,8 +269,8 @@ void main() {
       // 32 bytes base64-encodes to 44 chars with one '=' of padding,
       // which the builder strips. This is the real shape of a key.
       final key = base64Encode(List<int>.filled(32, 9));
-      final stripped = key.replaceAll('+', '-').replaceAll('/', '_')
-          .replaceAll('=', '');
+      final stripped =
+          key.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
       expect(stripped.length % 4, isNot(0), reason: 'needs padding back');
       expect(decodeDropKeyParam(stripped), hasLength(32));
     });

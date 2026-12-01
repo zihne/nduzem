@@ -71,11 +71,18 @@ import 'dart:typed_data';
 /// carried `identity_pub` in `k` and no `v` at all.
 const int dropFragmentVersion = 2;
 
-/// Build `https://<host>/#/drop/<id>?v=2&k=<per-drop public key>`.
+/// Build `https://<host>/#/drop/<id>?v=2&k=<per-drop public key>`,
+/// optionally with `&a=<attribution block>`.
 ///
 /// [dropKeyB64] must be the public half of the keypair derived for this
 /// drop by `DropKeys.derive` — never the owner's `identity_pub`, which
 /// is what made v1 links linkable to one another.
+///
+/// [attrB64] is the optional attribution block from
+/// `DropAttribution.seal` (ADR-0041 decision 2), which names the owner
+/// to an uploader who has the drop password and is an opaque blob to
+/// anyone else. Omitted means attribution is off, which is the default:
+/// a link with no `a` is not a degraded link, it is the anonymous one.
 ///
 /// [appUrlBase] is where the WEB APP is served (`app.nduzem.com`), not
 /// `AppConfig.appUrlBase`. The share host is the bare marketing
@@ -85,6 +92,7 @@ String buildDropUploadUrl({
   required Uri appUrlBase,
   required String dropId,
   required String dropKeyB64,
+  String? attrB64,
 }) {
   if (dropId.isEmpty) {
     throw ArgumentError.value(dropId, 'dropId', 'must not be empty');
@@ -100,10 +108,8 @@ String buildDropUploadUrl({
 
   // base64url without padding, matching link mode's K_file encoding so
   // the web side has one decoding path rather than two.
-  final k = dropKeyB64
-      .replaceAll('+', '-')
-      .replaceAll('/', '_')
-      .replaceAll('=', '');
+  final k =
+      dropKeyB64.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 
   // Everything after `#` is the client-side route plus its parameters.
   // The host part keeps any path the deployment is served under.
@@ -111,7 +117,13 @@ String buildDropUploadUrl({
       ? appUrlBase.path.substring(0, appUrlBase.path.length - 1)
       : appUrlBase.path;
   final origin = appUrlBase.replace(path: trimmed).toString();
-  return '$origin/#/drop/$dropId?v=$dropFragmentVersion&k=$k';
+  final base = '$origin/#/drop/$dropId?v=$dropFragmentVersion&k=$k';
+  // `seal` already emits base64url without padding, so there is nothing
+  // to percent-encode. Appended last so the key's position in the link
+  // does not move when attribution is switched on, which keeps the two
+  // links visually comparable when someone is debugging one.
+  if (attrB64 == null || attrB64.isEmpty) return base;
+  return '$base&a=$attrB64';
 }
 
 /// Recover the per-drop X25519 public key from the `k` parameter of a

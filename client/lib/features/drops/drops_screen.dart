@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../api/drops_api.dart';
+import '../../crypto/drop_attribution.dart';
 import '../../crypto/drop_key.dart';
 import '../../storage/secure_storage.dart';
 import '../../widgets/max_width_content.dart';
@@ -69,6 +70,27 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
     return storage.read(SecureStore.identityPrivateKeyFor(session.userId));
   }
 
+  /// The owner's Ed25519 keypair, for vouching for a drop key.
+  ///
+  /// Both halves: the private one signs, and the public one travels
+  /// inside the encrypted block so the uploader can check the
+  /// signature. Returns null if either is missing, in which case the
+  /// link is built without attribution rather than failing — an
+  /// anonymous link still works, and that is the default anyway.
+  Future<({String pub, String priv})?> _ownSigningKeys() async {
+    final session = ref.read(authSessionProvider).valueOrNull;
+    if (session == null) return null;
+    final storage = ref.read(secureStorageProvider);
+    final pub = await storage.read(
+      SecureStore.signingPublicKeyFor(session.userId),
+    );
+    final priv = await storage.read(
+      SecureStore.signingPrivateKeyFor(session.userId),
+    );
+    if (pub == null || pub.isEmpty || priv == null || priv.isEmpty) return null;
+    return (pub: pub, priv: priv);
+  }
+
   Future<void> _create() async {
     final spec = await showDialog<_NewLinkSpec>(
       context: context,
@@ -105,6 +127,44 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
       );
       identityPriv.fillRange(0, identityPriv.length, 0);
 
+      // Attribution, when the owner asked for it. Built here and not
+      // later because it is encrypted under the drop password, and this
+      // is the only moment that password exists outside the uploader's
+      // hands: `POST /v1/drops` returns it once and the server keeps
+      // only an argon2id hash. That is why there is no "copy the link
+      // again" anywhere on this screen.
+      String? attrB64;
+      if (spec.attributionLabel != null) {
+        // Never fatal. The drop already exists on the server by this
+        // point — it has to, because sealing needs its id and its
+        // one-time password — so throwing here would leave the owner
+        // with an error, no link, and a live drop they can never use,
+        // since the password is shown once and never re-displayed.
+        // An anonymous link is a worse outcome than an attributed one
+        // and a far better outcome than no link at all.
+        try {
+          final signing = await _ownSigningKeys();
+          if (signing != null) {
+            final sodium = await ref.read(sodiumProvider.future);
+            final signingPriv = Uint8List.fromList(base64Decode(signing.priv));
+            try {
+              attrB64 = DropAttribution(sodium).seal(
+                label: spec.attributionLabel!,
+                signingPublic: Uint8List.fromList(base64Decode(signing.pub)),
+                signingPrivate: signingPriv,
+                dropPublicKey: dropKey.publicKey,
+                dropId: created.dropId,
+                password: created.password,
+              );
+            } finally {
+              signingPriv.fillRange(0, signingPriv.length, 0);
+            }
+          }
+        } on Object {
+          attrB64 = null;
+        }
+      }
+
       final config = ref.read(appConfigProvider);
       final url = buildDropUploadUrl(
         // appUrlBase, NOT shareUrlBase. The share host is the bare
@@ -114,6 +174,7 @@ class _DropsScreenState extends ConsumerState<DropsScreen> {
         appUrlBase: config.appUrlBase,
         dropId: created.dropId,
         dropKeyB64: dropKey.publicKeyB64,
+        attrB64: attrB64,
       );
       if (!mounted) return;
       await showDialog<void>(
@@ -277,10 +338,19 @@ class _NewLinkSpec {
     required this.label,
     required this.maxFiles,
     required this.expiresInDays,
+    this.attributionLabel,
   });
   final String label;
   final int maxFiles;
   final int expiresInDays;
+
+  /// The name to show an uploader who has the password, or null for an
+  /// anonymous link (ADR-0041 decision 2).
+  ///
+  /// Null is the default and is not a lesser link: it is the one that
+  /// reveals nothing to anyone who finds it. Separate from [label],
+  /// which only the owner ever sees and in practice names a client.
+  final String? attributionLabel;
 }
 
 class _NewLinkDialog extends StatefulWidget {
@@ -299,23 +369,36 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
   static const _fileChoices = <int>[1, 3, 5, 10, 25, 50];
   static const _dayChoices = <int>[7, 14, 30, 90];
 
+  final _attribution = TextEditingController();
+
   int _maxFiles = 10;
   int _days = 30;
+
+  /// Off by default, and that default is a decision rather than a
+  /// convenience. On, an uploader holding the password learns who you
+  /// are; off, nobody who finds the link learns anything.
+  bool _attributionOn = false;
 
   @override
   void dispose() {
     _controller.dispose();
+    _attribution.dispose();
     super.dispose();
   }
 
   void _submit() {
     final label = _controller.text.trim();
     if (label.isEmpty) return;
+    final attribution = _attribution.text.trim();
+    // An empty name with the switch on would produce a link that
+    // promises attribution and shows a blank, so it is treated as off.
     Navigator.of(context).pop(
       _NewLinkSpec(
         label: label,
         maxFiles: _maxFiles,
         expiresInDays: _days,
+        attributionLabel:
+            _attributionOn && attribution.isNotEmpty ? attribution : null,
       ),
     );
   }
@@ -370,6 +453,32 @@ class _NewLinkDialogState extends State<_NewLinkDialog> {
                 ],
                 onChanged: (v) => setState(() => _days = v ?? _days),
               ),
+              const SizedBox(height: 8),
+              // Plain language, and it states the cost rather than
+              // selling the feature. Someone collecting documents from
+              // opposing parties needs to understand that switching
+              // this on is what makes the link identifiable.
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _attributionOn,
+                onChanged: (v) => setState(() => _attributionOn = v),
+                title: const Text('Show your name to whoever uploads'),
+                subtitle: const Text(
+                  'Only someone who has the password can see it. Leave '
+                  'this off and the link says nothing about you.',
+                ),
+              ),
+              if (_attributionOn) ...[
+                TextField(
+                  controller: _attribution,
+                  maxLength: DropAttribution.labelMaxChars,
+                  decoration: const InputDecoration(
+                    labelText: 'Name to show',
+                    helperText:
+                        'How you want to be recognised, e.g. your firm.',
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -449,8 +558,18 @@ class _LinkAndPasswordDialog extends StatelessWidget {
 /// than an ISO timestamp they have to decode.
 String _date(DateTime at) {
   const months = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December',
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
   ];
   final d = at.toLocal();
   return '${d.day} ${months[d.month - 1]} ${d.year}';
