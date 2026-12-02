@@ -273,6 +273,15 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   /// Which fragment format this link claims to be.
   DropLinkVersion get _version => classifyDropLinkVersion(widget.versionParam);
 
+  /// Whether this link carries an attribution block at all.
+  ///
+  /// Keyed on the parameter's presence and nothing else, which is why
+  /// it is safe to tell the uploader about: whoever holds the link can
+  /// already see `&a=` in it. What the block *says* still takes the
+  /// password. See [_AttributionPendingNote].
+  bool get _hasAttribution =>
+      widget.attrParam != null && widget.attrParam!.isNotEmpty;
+
   Future<void> _loadInfo() async {
     try {
       final svc = await ref.read(dropUploadServiceProvider.future);
@@ -567,9 +576,16 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
               helperText: 'Sent to you separately from the link.',
             ),
           ),
+          // Either the name, or a line saying a name is waiting. The
+          // two are mutually exclusive and swap at exactly the moment
+          // the password opens the block, so the pair leaks nothing the
+          // name's own appearance did not already leak.
           if (_claim != null) ...[
             const SizedBox(height: 16),
             _AttributionNote(label: _claim!.label),
+          ] else if (_hasAttribution) ...[
+            const SizedBox(height: 16),
+            const _AttributionPendingNote(),
           ],
           if (_labels.isNotEmpty) ...[
             const SizedBox(height: 24),
@@ -770,6 +786,56 @@ class _WhatIsThis extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// A name is waiting behind the password (ADR-0041 decision 2).
+///
+/// **WHY SAY ANYTHING AT ALL.** The reference labels on this page come
+/// out of the fragment in the clear and render immediately; the name
+/// does not, because it is sealed under the drop password. So a page
+/// built from a link that carries both looks fully drawn with the name
+/// simply missing, and the uploader has no way to tell a feature that
+/// is waiting on them from one that is broken. This line is the
+/// difference, and it also gives the password a second, visible reason
+/// to be typed.
+///
+/// **WHY IT IS NOT AN ORACLE.** It is keyed on the *presence* of the
+/// `a` parameter and on nothing else — not on a derivation, not on a
+/// typed password, not on whether a typed password worked. Anyone
+/// holding the link can already see `&a=` in it, so this tells them
+/// nothing they could not read off their own URL bar. It is replaced
+/// by [_AttributionNote] at the moment the block opens, which is the
+/// same signal the name's own appearance carries; a wrong password
+/// leaves this line exactly as it was, indistinguishable from no
+/// password typed at all.
+///
+/// The icon is a lock and not a shield or a tick. A lock is a statement
+/// about this one string's state — encrypted, not yet opened — and not
+/// a claim that we checked anything, which is the distinction
+/// [_AttributionNote] exists to protect.
+class _AttributionPendingNote extends StatelessWidget {
+  const _AttributionPendingNote();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.lock_outline, size: 16, color: scheme.onSurfaceVariant),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'The person who created this link chose to show you their '
+            'name, encrypted. Enter the password you were given and it '
+            'appears here.',
+            style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ),
+      ],
     );
   }
 }
