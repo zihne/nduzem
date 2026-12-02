@@ -284,6 +284,117 @@ Future<void> main() async {
         });
       });
 
+      group('the line that says a name is waiting', () {
+        // WHY THIS EXISTS AT ALL. The reference labels come out of the
+        // fragment in the clear and render on load; the name does not,
+        // because it is sealed under the password. Without this line a
+        // link carrying both draws a page that looks finished with the
+        // name simply missing, and the uploader cannot tell a feature
+        // waiting on them from a broken one. That was reported from a
+        // real link.
+        const waiting = 'chose to show you their name';
+
+        testWidgets('is there before a password is typed', (tester) async {
+          final l = link(attributed: true);
+          await pump(tester, dropKeyParam: l.keyParam, attrParam: l.attrParam);
+
+          expect(find.textContaining(waiting), findsOneWidget);
+          // And it does not pre-empt the thing it is describing.
+          expect(
+            find.textContaining(ownerName, findRichText: true),
+            findsNothing,
+          );
+        });
+
+        testWidgets('is absent on a link that carries no name', (tester) async {
+          // The negative control. Most links are unattributed, and this
+          // line must not appear on a page where nothing is waiting.
+          final l = link(attributed: false);
+          await pump(tester, dropKeyParam: l.keyParam, attrParam: null);
+
+          expect(find.textContaining(waiting), findsNothing);
+        });
+
+        testWidgets('gives way to the name once the password opens it', (
+          tester,
+        ) async {
+          final l = link(attributed: true);
+          await pump(
+            tester,
+            dropKeyParam: l.keyParam,
+            attrParam: l.attrParam,
+            type: password,
+          );
+
+          expect(find.textContaining('This link was created by'), findsWidgets);
+          expect(
+            find.textContaining(waiting),
+            findsNothing,
+            reason: 'the promise and its fulfilment must not both be on screen',
+          );
+        });
+
+        testWidgets('a wrong password leaves it exactly as an untyped one', (
+          tester,
+        ) async {
+          // THE ORACLE PROPERTY, for the new line rather than the name.
+          // The whole reason this is safe to show is that it keys on the
+          // presence of `a` and nothing else. If anyone ever makes it
+          // depend on whether the block OPENS, the page starts telling a
+          // password grinder when a guess landed.
+          final l = link(attributed: true);
+
+          await pump(tester, dropKeyParam: l.keyParam, attrParam: l.attrParam);
+          final untyped = find.textContaining(waiting).evaluate().length;
+
+          await pump(
+            tester,
+            dropKeyParam: l.keyParam,
+            attrParam: l.attrParam,
+            type: 'WRON-GPAS-SWRD-XXXX-YYYY-ZZZZ',
+          );
+          final wrong = find.textContaining(waiting).evaluate().length;
+
+          expect(wrong, untyped);
+          expect(wrong, 1);
+        });
+
+        testWidgets('stays put on a block this link cannot open', (
+          tester,
+        ) async {
+          // Same property from the other side: a real block minted for a
+          // different drop, with the right password. The line is still
+          // there because `a` is still there, and no name appears. It
+          // promises that a name was attached, not that it is good.
+          final other = link(attributed: true, forDropId: otherDropId);
+          await pump(
+            tester,
+            dropKeyParam: other.keyParam,
+            attrParam: other.attrParam,
+            type: password,
+          );
+
+          expect(find.textContaining(waiting), findsOneWidget);
+          expect(
+            find.textContaining(ownerName, findRichText: true),
+            findsNothing,
+          );
+        });
+
+        testWidgets('does not stand between the uploader and sending', (
+          tester,
+        ) async {
+          // The page's actual job, on a link where the name is still
+          // sealed. Nothing here may gate the file picker.
+          final l = link(attributed: true);
+          await pump(tester, dropKeyParam: l.keyParam, attrParam: l.attrParam);
+
+          expect(find.text('Send a file'), findsOneWidget);
+          expect(find.textContaining('Choose files'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        });
+      });
+
       testWidgets('an attributed link still uploads like any other', (
         tester,
       ) async {
