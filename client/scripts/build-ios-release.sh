@@ -248,6 +248,45 @@ only wired into the workspace."
 fi
 ok "DEVELOPMENT_TEAM set"
 
+# A development certificate is enough to ARCHIVE. It is not enough to
+# EXPORT an App Store IPA, and the two steps are far apart: the archive
+# takes about a minute, then exportArchive fails with "No Accounts" and
+# "No signing certificate \"iOS Distribution\" found" repeated once per
+# retry. That message names neither the missing certificate type nor
+# the fact that Xcode has no Apple ID signed in, so check both here
+# while failing costs a second instead of a minute.
+#
+# Only the store and ad-hoc methods need a distribution identity;
+# `development` deliberately runs on the certificate we already have.
+if [[ "$EXPORT_METHOD" != "development" && -z "$EXPORT_PLIST" ]]; then
+    IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    # Apple renamed the identity: "iPhone Distribution" on older
+    # certificates, "Apple Distribution" since 2018. Accept either.
+    if ! grep -qE '"(Apple|iPhone) Distribution' <<<"$IDENTITIES"; then
+        fail "No distribution certificate in the keychain, so an
+app-store export will fail AFTER the archive succeeds.
+
+What is present:
+$(grep -oE '"[^"]+"' <<<"$IDENTITIES" | sed 's/^/  /' || echo '  (none)')
+
+A development certificate signs a build for your own device. The App
+Store export needs an Apple Distribution certificate, and Xcode will
+create one for you once it has an account to create it under:
+
+  Xcode → Settings → Accounts → + → Apple ID → sign in
+  then select the team → Manage Certificates… → + → Apple Distribution
+
+The 'No Accounts' half of the export error is that sign-in step. Doing
+it in Xcode is better than downloading a certificate from the developer
+portal, because Xcode keeps the private key in the login keychain where
+exportArchive looks for it.
+
+To build something installable right now without any of this:
+  IOS_EXPORT_METHOD=development $0"
+    fi
+    ok "distribution certificate present"
+fi
+
 # --- 4. Settings that fail silently ----------------------------------
 # Both of these produce a working build whose behaviour is quietly
 # wrong, so they're worth asserting on every release rather than
@@ -434,9 +473,76 @@ SHIPPED_ID=$(plist_get CFBundleIdentifier)
 SHIPPED_VER=$(plist_get CFBundleShortVersionString)
 SHIPPED_BUILD=$(plist_get CFBundleVersion)
 SHIPPED_ENC=$(plist_get ITSAppUsesNonExemptEncryption)
+# Optional, and deliberately not fatal when absent. Apple's
+# export-compliance approval lives on the app record, so a build
+# without this key is submittable; the key only stops App Store
+# Connect asking the question again after a metadata change. A WRONG
+# value here is a rejection, so nothing in this script invents one.
+SHIPPED_CODE=$(plist_get ITSEncryptionExportComplianceCode)
 SHIPPED_MIN=$(plist_get MinimumOSVersion)
 
 [[ -n "$SHIPPED_ID" ]] || fail "built app has no CFBundleIdentifier"
+
+# Purpose strings for protected APIs the binary merely LINKS.
+#
+# Build 42 was rejected by ITMS-90683 for a camera string, on an app
+# with no camera feature: file_picker depends on DKImagePickerController,
+# which bundles DKCamera, so the linker pulls in AVCapture* whether or
+# not any code path reaches it. Apple's scan is static, so a linker edge
+# is indistinguishable from a feature.
+#
+# Checking the SOURCE Info.plist would miss the point — what matters is
+# which APIs are in the shipped Mach-O. So read the symbols.
+#
+# This warns rather than fails, on purpose. Apple enforces a SUBSET of
+# these and we deliberately do not declare permissions the app cannot
+# use (see the comment block in ios/Runner/Info.plist). Failing here
+# would pressure the next person into declaring all of them to get a
+# green run, which is the wrong trade for this product.
+if command -v nm >/dev/null; then
+    APP_BIN="$APP/$(plist_get CFBundleExecutable)"
+    if [[ -f "$APP_BIN" ]]; then
+        SYMS=$(nm -u "$APP_BIN" 2>/dev/null || true)
+        MISSING=()
+        # key<TAB>symbol-regex
+        while IFS=$'\t' read -r PKEY PPAT; do
+            [[ -n "$PKEY" ]] || continue
+            grep -qE "$PPAT" <<<"$SYMS" || continue
+            /usr/libexec/PlistBuddy -c "Print :$PKEY" "$APP/Info.plist" \
+                >/dev/null 2>&1 && continue
+            MISSING+=("$PKEY")
+        done <<'PURPOSE_KEYS'
+NSCameraUsageDescription	_OBJC_CLASS_\$_AVCaptureDevice|_OBJC_CLASS_\$_UIImagePickerController
+NSMicrophoneUsageDescription	_OBJC_CLASS_\$_AVAudioRecorder|_OBJC_CLASS_\$_AVCaptureAudioDataOutput
+NSPhotoLibraryUsageDescription	_OBJC_CLASS_\$_PHPhotoLibrary|_OBJC_CLASS_\$_PHAsset
+NSPhotoLibraryAddUsageDescription	_OBJC_CLASS_\$_PHAssetCreationRequest|_UIImageWriteToSavedPhotosAlbum
+NSLocationWhenInUseUsageDescription	_OBJC_CLASS_\$_CLLocationManager
+NSContactsUsageDescription	_OBJC_CLASS_\$_CNContactStore
+NSCalendarsUsageDescription	_OBJC_CLASS_\$_EKEventStore
+NSBluetoothAlwaysUsageDescription	_OBJC_CLASS_\$_CBCentralManager
+NSFaceIDUsageDescription	_OBJC_CLASS_\$_LAContext
+NSMotionUsageDescription	_OBJC_CLASS_\$_CMMotionManager
+NSSpeechRecognitionUsageDescription	_OBJC_CLASS_\$_SFSpeechRecognizer
+NSUserTrackingUsageDescription	_OBJC_CLASS_\$_ATTrackingManager
+PURPOSE_KEYS
+        if (( ${#MISSING[@]} )); then
+            warn "The shipped binary references protected APIs with no
+purpose string declared:
+
+$(printf '  %s\n' "${MISSING[@]}")
+
+Apple enforces only some of these, and ITMS-90683 names one at a time,
+so a submission may pass today and fail on the same key later. If one
+of the above IS rejected, add it and update the comment block in
+ios/Runner/Info.plist rather than re-deriving where it came from.
+
+These are almost certainly linker edges from DKImagePickerController
+via file_picker, not features. Migrating to file_selector removes them."
+        else
+            ok "every protected API referenced has a purpose string"
+        fi
+    fi
+fi
 [[ "$SHIPPED_ENC" == "true" || "$SHIPPED_ENC" == "false" ]] \
     || fail "ITSAppUsesNonExemptEncryption did not make it into the built app."
 
@@ -486,6 +592,11 @@ printf '  Bundle id:  %s\n' "$SHIPPED_ID"
 printf '  Version:    %s (build %s)\n' "$SHIPPED_VER" "$SHIPPED_BUILD"
 printf '  Min iOS:    %s\n' "$SHIPPED_MIN"
 printf '  Encryption: ITSAppUsesNonExemptEncryption=%s\n' "$SHIPPED_ENC"
+if [[ -n "$SHIPPED_CODE" ]]; then
+    printf '  Export code: %s\n' "$SHIPPED_CODE"
+else
+    printf '  Export code: (none in Info.plist — optional; see note 3)\n'
+fi
 printf '%s─────────────────────────────────────────────%s\n\n' "$C_BOLD" "$C_RESET"
 
 # --- 12. Validate / upload (opt-in) ----------------------------------
@@ -535,12 +646,23 @@ Notes:
      search dirs). Or drag the IPA into Transporter.app.
 
   3. Export compliance: this build declares it uses non-exempt
-     encryption. Before the first submission, file a year-end
-     self-classification report with BIS (ECCN 5D992.c). Asked once
-     per app, not per build — see docs/dev/ios-platform-setup.md.
+     encryption. Apple's export-compliance review was APPROVED on
+     2026-12-05, so this no longer blocks submission. If that approval
+     came with a code, put it in Info.plist as
+     ITSEncryptionExportComplianceCode and it will appear above.
 
-  4. In-app purchase does NOT work on iOS yet. iap_purchase_service.dart
-     returns early unless Platform.isAndroid, and the server's
-     AppleReceiptVerifier is stub-only, so a TestFlight tester cannot
-     complete a purchase. Android is the only place billing works today.
+     The US side is SEPARATE and unresolved: EAR amendments of March
+     2021 removed most mass-market 5D992 products from annual
+     self-classification reporting, while BIS's own guidance pages
+     still read the old way. Settle it against the current 15 CFR
+     740.17 before filing or not filing — see
+     docs/dev/ios-platform-setup.md.
+
+  4. In-app purchase: the CODE is in place on both sides — the client
+     admits Platform.isIOS and routes platform:'apple', and the server
+     verifies a StoreKit 2 signed JWS offline. What is missing is the
+     App Store Connect product catalog, without which the paywall
+     queries StoreKit and renders empty. No purchase has ever completed
+     on iOS, so treat the first TestFlight one as a test.
+     See docs/dev/ios-platform-setup.md.
 EOF
