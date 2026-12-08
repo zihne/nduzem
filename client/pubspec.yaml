@@ -5,7 +5,7 @@ publish_to: none
 # Version scheme: MAJOR.MINOR.PATCH+BUILD. BUILD is a monotonic counter that
 # store submissions bump so the same source can be re-signed without a version
 # regression. See docs/adr/0001-client-architecture.md.
-version: 0.1.0+42
+version: 0.1.0+43
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -61,11 +61,20 @@ dependencies:
   # (download → decrypt → write).
   path_provider: ^2.1.5
 
-  # M3.3: Play Billing on Android (StoreKit on iOS, stubbed server-side
-  # for now). Bundles the Play Billing Library into the AAB — no manifest
-  # edits needed for v3.x. On platforms without a real store (iOS today,
-  # desktop/web) we fall back to the STUB:<sku>:<txn> receipt path per
-  # ADR-0002.
+  # M3.3: Play Billing on Android, StoreKit 2 on iOS. Bundles the Play
+  # Billing Library into the AAB — no manifest edits needed for v3.x.
+  # The iOS half (in_app_purchase_storekit) is a transitive dep linked
+  # through Swift Package Manager, so it does NOT appear in
+  # ios/Podfile.lock; look in ios/Runner/GeneratedPluginRegistrant.m
+  # for InAppPurchasePlugin to confirm it is in the build.
+  #
+  # On platforms with no real store (web, desktop) we fall back to the
+  # STUB:<sku>:<txn> receipt path per ADR-0002. iOS used to be in that
+  # list and no longer is: the server's AppleReceiptVerifier verifies a
+  # real StoreKit 2 signed JWS. What iOS still lacks is products in App
+  # Store Connect, without which queryProducts returns an empty set and
+  # the paywall renders with nothing to buy — which looks exactly like
+  # "not wired up" but is a catalogue gap, not a code gap.
   in_app_purchase: ^3.2.0
 
   # Direct dep because we call `InAppPurchaseAndroidPlatformAddition

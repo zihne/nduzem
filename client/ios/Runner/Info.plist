@@ -108,6 +108,37 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Nduzem needs access only when you pick a photo or video to send. The file is encrypted on this device before it is uploaded — the server never sees its contents.</string>
 	<!--
+		Same cause as the photo string above, and the reason build 42 was
+		rejected: ITMS-90683, 2026-12-05. DKImagePickerController bundles
+		DKCamera, so the binary carries hard references to
+		AVCaptureDevice, AVCaptureSession and AVCapturePhotoOutput even
+		though nothing in this app can reach a camera — there is no code
+		path to it, only a linker edge.
+
+		Verified in the rejected binary (build 42), DKImagePickerController
+		also drags in three more protected APIs that Apple's scan did NOT
+		enforce on that submission:
+
+		  _OBJC_CLASS_$_PHAssetCreationRequest   -> NSPhotoLibraryAddUsageDescription
+		  _OBJC_CLASS_$_CLLocationManager        -> NSLocationWhenInUseUsageDescription
+		  _OBJC_CLASS_$_CMMotionManager          -> NSMotionUsageDescription
+
+		Those are deliberately NOT declared. Declaring a permission this
+		app cannot use is a claim on the user we do not need to make, and
+		on a product whose whole argument is "we see nothing" the cost of
+		an unnecessary declaration is higher than one more round trip.
+		If a later submission flags any of them, add it then and point at
+		this comment rather than re-deriving the cause.
+
+		The actual fix is to stop depending on DKImagePickerController.
+		We only use the document picker, so `file_selector` would remove
+		all four linker edges. file_picker's Package.swift hardcodes the
+		dependency and the PICKER_MEDIA / PICKER_AUDIO defines, so it
+		cannot be disabled from our side the way it can under CocoaPods.
+	-->
+	<key>NSCameraUsageDescription</key>
+	<string>Nduzem does not use the camera. A file-picker library it depends on includes camera code that iOS requires be declared, even unused. If a camera prompt ever appears, you can safely decline it.</string>
+	<!--
 		Export compliance. Nduzem's primary function is encryption
 		(X25519 / Ed25519 / XChaCha20-Poly1305 via libsodium), so it does
 		NOT qualify for the Category 5 Part 2 exemptions Apple asks about
@@ -121,5 +152,7 @@
 	-->
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<true/>
+	<key>ITSEncryptionExportComplianceCode</key>
+	<string>4a3d8eda-52ac-45e0-9ebd-beb8354b764b</string>
 </dict>
 </plist>
