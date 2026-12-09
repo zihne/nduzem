@@ -41,7 +41,9 @@ class DropUploadsApi {
   ///
   /// **The slot is consumed here, not at commit.** Abandoning an upload
   /// costs the owner one of their allowance, so do not call this until
-  /// the user has actually chosen a file.
+  /// the user has actually chosen a file — and do not call it to retry
+  /// a file that already has a reservation. Use [retry] for that, or
+  /// each attempt spends another of the owner's slots.
   Future<DropUploadTicket> initiate({
     required String dropId,
     required String password,
@@ -50,6 +52,43 @@ class DropUploadsApi {
     final body = await _client.post(
       '/v1/uploads/$dropId/initiate',
       body: <String, dynamic>{'password': password, 'byte_count': byteCount},
+    );
+    return DropUploadTicket(
+      transferId: body['transfer_id'] as String,
+      storageKey: body['storage_key'] as String,
+      uploadUrl: body['upload_url'] as String,
+    );
+  }
+
+  /// `POST /v1/uploads/{id}/retry` — a fresh presigned PUT for a slot
+  /// already paid for.
+  ///
+  /// **Use this instead of [initiate] when resuming a failed upload.**
+  /// A slot is consumed at initiate and never refunded, so calling
+  /// initiate again to retry the same file spends a second slot: ten
+  /// failures on one file used to retire a ten-file link. This reuses
+  /// the reservation, and returns the same `transfer_id` and
+  /// `storage_key` with a new URL.
+  ///
+  /// Not retryable once committed — the server answers the uniform 404,
+  /// because re-presigning a delivered file would let a link-holder
+  /// overwrite a document the owner has already been told about.
+  ///
+  /// Rate limited more carefully than the others, in its own bucket. A
+  /// 429 here means wait, not that the link is unusable.
+  Future<DropUploadTicket> retry({
+    required String dropId,
+    required String password,
+    required String transferId,
+    required int byteCount,
+  }) async {
+    final body = await _client.post(
+      '/v1/uploads/$dropId/retry',
+      body: <String, dynamic>{
+        'password': password,
+        'transfer_id': transferId,
+        'byte_count': byteCount,
+      },
     );
     return DropUploadTicket(
       transferId: body['transfer_id'] as String,

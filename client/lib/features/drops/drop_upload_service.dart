@@ -91,6 +91,19 @@ class DropUploadService {
   /// filename is — and they are attached to **every file in the
   /// submission**, because the uploader fills the form once and the
   /// references describe the submission rather than any one file.
+  /// Send one file through a drop.
+  ///
+  /// Pass [resumeTransferId] to retry a file that already holds a
+  /// reservation, and that reservation is reused instead of a new one
+  /// being bought. Without it every attempt at the same file spends
+  /// another of the owner's upload slots, which is how ten failures
+  /// came to retire a ten-file link.
+  ///
+  /// Once a reservation exists, any failure throws
+  /// [DropUploadInterrupted] carrying its transfer id, so a caller can
+  /// hand it back here instead of starting again. A failure BEFORE the
+  /// reservation — a closed link, an oversized file — throws as it
+  /// always did, because there is nothing yet to resume.
   Future<DropUploadResult> upload({
     required String dropId,
     required String password,
@@ -98,6 +111,7 @@ class DropUploadService {
     required Uint8List dropKey,
     List<HeaderField> requestedFields = const [],
     DropUploadInfo? knownInfo,
+    String? resumeTransferId,
     void Function(DropUploadPhase phase, int done, int total)? onProgress,
   }) async {
     if (dropKey.isEmpty) {
@@ -175,66 +189,115 @@ class DropUploadService {
       recipientIdentityPublic: dropKey,
     );
 
-    final ticket = await _api.initiate(
-      dropId: dropId,
-      password: password,
-      byteCount: estimated,
-    );
+    // Reuse the reservation if we were given one, buy a new one if not.
+    // This branch is the whole fix: `/initiate` consumes an upload slot
+    // and never refunds it, so retrying through it charged the owner a
+    // second time for a file they had already paid for.
+    //
+    // Deriving a fresh file key above is fine for a resumed upload. The
+    // PUT overwrites the single key this reservation owns, and the
+    // envelope describing it is not written until commit, so the new
+    // key and the new ciphertext stay consistent with one another.
+    final ticket = resumeTransferId == null
+        ? await _api.initiate(
+            dropId: dropId,
+            password: password,
+            byteCount: estimated,
+          )
+        : await _api.retry(
+            dropId: dropId,
+            password: password,
+            transferId: resumeTransferId,
+            byteCount: estimated,
+          );
 
-    final handle = _fileCrypto.encryptToStream(
-      source: source,
-      key: suiteKeys.bodyKey,
-      onProgress: (d, t) => onProgress?.call(DropUploadPhase.encrypting, d, t),
-    );
-
-    // Single PUT. A drop is for a document, and the server's own cap
-    // keeps these well under the multipart threshold — adding a second
-    // upload path here would double the surface for no case anyone has
-    // asked for.
-    final buffer = BytesBuilder(copy: false);
-    await for (final chunk in handle.stream) {
-      buffer.add(chunk);
-    }
-    final body = buffer.takeBytes();
-    onProgress?.call(DropUploadPhase.uploading, 0, body.length);
-    final res = await _http.put(Uri.parse(ticket.uploadUrl), body: body);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ApiException(
-        statusCode: res.statusCode,
-        message: 'Upload to storage failed (HTTP ${res.statusCode}).',
+    // Everything from here on happens with a reservation already
+    // paid for, so no exit may lose its id: without one the caller
+    // cannot retry except by buying another slot, which is the whole
+    // defect this exists to close.
+    try {
+      final handle = _fileCrypto.encryptToStream(
+        source: source,
+        key: suiteKeys.bodyKey,
+        onProgress: (d, t) =>
+            onProgress?.call(DropUploadPhase.encrypting, d, t),
       );
+
+      // Single PUT. A drop is for a document, and the server's own cap
+      // keeps these well under the multipart threshold — adding a second
+      // upload path here would double the surface for no case anyone has
+      // asked for.
+      final buffer = BytesBuilder(copy: false);
+      await for (final chunk in handle.stream) {
+        buffer.add(chunk);
+      }
+      final body = buffer.takeBytes();
+      onProgress?.call(DropUploadPhase.uploading, 0, body.length);
+      final res = await _http.put(Uri.parse(ticket.uploadUrl), body: body);
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw ApiException(
+          statusCode: res.statusCode,
+          message: 'Upload to storage failed (HTTP ${res.statusCode}).',
+        );
+      }
+      onProgress?.call(DropUploadPhase.uploading, body.length, body.length);
+
+      final summary = await handle.done;
+      final encHeader = _envelope.buildEncHeader(
+        filename: source.filename,
+        mime: source.mimeType,
+        plaintextLength: source.lengthBytes,
+        blobSha256Hex: summary.blobSha256Hex,
+        fileKey: suiteKeys.headerKey,
+        fields: fields,
+      );
+      final signature = _envelope.signBlobSha256(
+        blobSha256Hex: summary.blobSha256Hex,
+        signingPrivate: ephemeral.signingPrivate,
+      );
+
+      final stored = await _api.commit(
+        dropId: dropId,
+        password: password,
+        transferId: ticket.transferId,
+        blobSha256Hex: summary.blobSha256Hex,
+        encHeaderB64: base64Encode(encHeader),
+        signatureB64: base64Encode(signature),
+        wrappedKeyB64: base64Encode(wrappedKey),
+        senderIdentityPubB64: ephemeral.identityPublicB64,
+        senderSigningPubB64: ephemeral.signingPublicB64,
+        cryptoSuite: suite.wireValue,
+      );
+      onProgress?.call(DropUploadPhase.done, stored, stored);
+      return DropUploadResult(transferId: ticket.transferId, byteCount: stored);
+    } on DropUploadInterrupted {
+      rethrow;
+    } catch (cause) {
+      throw DropUploadInterrupted(transferId: ticket.transferId, cause: cause);
     }
-    onProgress?.call(DropUploadPhase.uploading, body.length, body.length);
-
-    final summary = await handle.done;
-    final encHeader = _envelope.buildEncHeader(
-      filename: source.filename,
-      mime: source.mimeType,
-      plaintextLength: source.lengthBytes,
-      blobSha256Hex: summary.blobSha256Hex,
-      fileKey: suiteKeys.headerKey,
-      fields: fields,
-    );
-    final signature = _envelope.signBlobSha256(
-      blobSha256Hex: summary.blobSha256Hex,
-      signingPrivate: ephemeral.signingPrivate,
-    );
-
-    final stored = await _api.commit(
-      dropId: dropId,
-      password: password,
-      transferId: ticket.transferId,
-      blobSha256Hex: summary.blobSha256Hex,
-      encHeaderB64: base64Encode(encHeader),
-      signatureB64: base64Encode(signature),
-      wrappedKeyB64: base64Encode(wrappedKey),
-      senderIdentityPubB64: ephemeral.identityPublicB64,
-      senderSigningPubB64: ephemeral.signingPublicB64,
-      cryptoSuite: suite.wireValue,
-    );
-    onProgress?.call(DropUploadPhase.done, stored, stored);
-    return DropUploadResult(transferId: ticket.transferId, byteCount: stored);
   }
+}
+
+/// A failure after the upload slot was reserved.
+///
+/// Carries the reservation so the caller can pass it back as
+/// `resumeTransferId` rather than calling `/initiate` again. Retrying
+/// through initiate is what made a flaky connection cost the owner a
+/// slot per attempt.
+///
+/// [cause] is the original failure, unchanged, so existing handling for
+/// [ApiException] and the rest still applies once unwrapped.
+class DropUploadInterrupted implements Exception {
+  const DropUploadInterrupted({required this.transferId, required this.cause});
+
+  /// The reservation to resume. Still pending, still paid for.
+  final String transferId;
+
+  /// What actually went wrong.
+  final Object cause;
+
+  @override
+  String toString() => 'DropUploadInterrupted($transferId): $cause';
 }
 
 enum DropUploadPhase { encrypting, uploading, done }

@@ -90,6 +90,18 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   /// Per-file outcome, by index. Absent means not attempted yet.
   final Map<int, String?> _results = {};
 
+  /// Upload slots already paid for, by file index.
+  ///
+  /// A slot is consumed at `/initiate` and never refunded, so pressing
+  /// Send again after a failure used to buy a second one for the same
+  /// file: ten attempts retired a ten-file link. Holding the id here
+  /// lets the next attempt resume the reservation instead.
+  ///
+  /// Keyed by index, which is stable for as long as the selection is —
+  /// and `_pick` clears this, because after a new selection an index
+  /// means a different file.
+  final Map<int, String> _reservations = {};
+
   int _current = 0;
   bool _busy = false;
   String? _error;
@@ -303,6 +315,9 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
     setState(() {
       _files = picked;
       _results.clear();
+      // Indexes now mean different files, so a reservation held against
+      // one would resume the wrong upload.
+      _reservations.clear();
       _error = null;
       // Reset, or a smaller second selection inherits an index into the
       // first. Two files then one file left `_current` at 1 against a
@@ -407,6 +422,8 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
           // the start of the run below, so it still reflects a link
           // that was open when the user pressed Send.
           knownInfo: batchInfo,
+          // Resume a slot this file already paid for, if it has one.
+          resumeTransferId: _reservations[i],
           onProgress: (phase, done, total) {
             if (!mounted) return;
             setState(() {
@@ -416,46 +433,65 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
             });
           },
         );
-        if (mounted) setState(() => _results[i] = null);
-      } on DropFileTooLargeException catch (e) {
-        if (mounted) {
-          setState(
-            () => _results[i] = 'Too big — the limit is '
-                '${(e.maxBytes / (1024 * 1024)).toStringAsFixed(0)} MB',
-          );
-        }
-      } on DropClosedException {
-        // The link filled up or was closed part-way through. Stop:
-        // every further attempt would fail the same way, and each one
-        // costs the owner a slot.
         if (mounted) {
           setState(() {
-            _results[i] = 'The link stopped accepting files';
-            _open = false;
+            _results[i] = null;
+            // Delivered, so the reservation is spent for good. Leaving
+            // it would let a later Send try to resume a committed
+            // transfer, which the server refuses outright.
+            _reservations.remove(i);
           });
         }
-        break;
-      } on ApiException catch (e) {
-        // 507 is the recipient being out of storage, which the server
-        // now detects at /initiate — before the bytes move. Its own
-        // wording is better than anything generic we could substitute,
-        // and it is the one failure here the uploader cannot fix by
-        // retrying, so it must not read as a transient error.
-        //
-        // Note the cumulative case handles itself: uploads run in
-        // sequence and each commit charges before the next initiate, so
-        // three 1 GB files against 2 GB of headroom land two and refuse
-        // the third BEFORE uploading it.
-        if (mounted) {
-          setState(
-            () => _results[i] = e.statusCode == 507
-                ? 'The recipient is out of storage'
-                : 'Did not send',
-          );
+      } catch (raw) {
+        // One catch rather than a chain, because the reservation has to
+        // be recorded before the failure is classified — and the
+        // classification is of the CAUSE, which may now arrive wrapped.
+        var cause = raw;
+        if (raw is DropUploadInterrupted) {
+          // Keep the slot. This is what makes the next attempt free.
+          _reservations[i] = raw.transferId;
+          cause = raw.cause;
         }
-        if (e.statusCode == 507) break;
-      } catch (e) {
-        if (mounted) setState(() => _results[i] = 'Did not send');
+
+        var stop = false;
+        String message;
+        if (cause is DropFileTooLargeException) {
+          message = 'Too big — the limit is '
+              '${(cause.maxBytes / (1024 * 1024)).toStringAsFixed(0)} MB';
+        } else if (cause is DropClosedException) {
+          // The link filled up or was closed part-way through. Stop:
+          // every further attempt would fail the same way.
+          message = 'The link stopped accepting files';
+          stop = true;
+        } else if (cause is ApiException && cause.statusCode == 507) {
+          // The recipient being out of storage, detected at /initiate
+          // before the bytes move. The one failure here the uploader
+          // cannot fix by trying again, so it must not read as
+          // transient.
+          //
+          // The cumulative case handles itself: uploads run in sequence
+          // and each commit charges before the next initiate, so three
+          // 1 GB files against 2 GB of headroom land two and refuse the
+          // third BEFORE uploading it.
+          message = 'The recipient is out of storage';
+          stop = true;
+        } else if (cause is ApiException && cause.statusCode == 429) {
+          // Our own retry bucket. Says wait, not that the link is
+          // unusable — and the slot is still held, so waiting costs
+          // nothing.
+          message = 'Too many attempts just now — wait a moment and '
+              'send again';
+        } else {
+          message = 'Did not send';
+        }
+
+        if (mounted) {
+          setState(() {
+            _results[i] = message;
+            if (cause is DropClosedException) _open = false;
+          });
+        }
+        if (stop) break;
       }
     }
 
