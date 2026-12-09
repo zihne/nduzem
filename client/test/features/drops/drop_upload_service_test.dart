@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:sodium_libs/sodium_libs.dart';
 
+import 'package:nduzem/api/api_client.dart';
 import 'package:nduzem/api/drop_uploads_api.dart';
 import 'package:nduzem/crypto/envelope.dart';
 import 'package:nduzem/crypto/file_crypto.dart';
@@ -738,6 +739,128 @@ void main() async {
         );
         verifyNever(() => api.info(any()));
       });
+
+      // --- resuming a reservation instead of buying another ---------
+
+      test('a resumed upload calls /retry and never /initiate', () async {
+        // The fix, stated as the server sees it. A slot is consumed at
+        // initiate and never refunded, so retrying through initiate
+        // charged the owner again for the same file — ten attempts
+        // retired a ten-file link.
+        final api = _FakeApi();
+        stubOpen(api);
+        when(
+          () => api.retry(
+            dropId: any(named: 'dropId'),
+            password: any(named: 'password'),
+            transferId: any(named: 'transferId'),
+            byteCount: any(named: 'byteCount'),
+          ),
+        ).thenAnswer(
+          (_) async => const DropUploadTicket(
+            transferId: 't-1',
+            storageKey: 'blobs/x',
+            uploadUrl: 'https://storage.example/put-again',
+          ),
+        );
+        when(
+          () => api.commit(
+            dropId: any(named: 'dropId'),
+            password: any(named: 'password'),
+            transferId: any(named: 'transferId'),
+            blobSha256Hex: any(named: 'blobSha256Hex'),
+            encHeaderB64: any(named: 'encHeaderB64'),
+            signatureB64: any(named: 'signatureB64'),
+            wrappedKeyB64: any(named: 'wrappedKeyB64'),
+            senderIdentityPubB64: any(named: 'senderIdentityPubB64'),
+            senderSigningPubB64: any(named: 'senderSigningPubB64'),
+            cryptoSuite: any(named: 'cryptoSuite'),
+          ),
+        ).thenAnswer((_) async => 1);
+
+        final captured = <http.Request>[];
+        await build(api, captured: captured).upload(
+          dropId: 'd-1',
+          password: 'pw',
+          source: _MemorySource(const [1, 2, 3]),
+          dropKey: owner.identityPublic,
+          resumeTransferId: 't-1',
+        );
+
+        verify(
+          () => api.retry(
+            dropId: 'd-1',
+            password: 'pw',
+            transferId: 't-1',
+            byteCount: any(named: 'byteCount'),
+          ),
+        ).called(1);
+        verifyNever(
+          () => api.initiate(
+            dropId: any(named: 'dropId'),
+            password: any(named: 'password'),
+            byteCount: any(named: 'byteCount'),
+          ),
+        );
+        // And it used the URL the retry handed back, not the first one.
+        expect(captured.single.url.path, '/put-again');
+      });
+
+      test(
+        'a failure after the reservation carries the transfer id back',
+        () async {
+          // Without this the slot is stranded: the caller has paid for
+          // a reservation and has no way to name it, so its only route
+          // forward is to buy another.
+          final api = _FakeApi();
+          stubOpen(api);
+          final failing = MockClient(
+            (_) async => http.Response('nope', 500),
+          );
+
+          try {
+            await build(api, client: failing).upload(
+              dropId: 'd-1',
+              password: 'pw',
+              source: _MemorySource(const [1, 2, 3]),
+              dropKey: owner.identityPublic,
+            );
+            fail('expected the upload to fail');
+          } on DropUploadInterrupted catch (e) {
+            expect(e.transferId, 't-1');
+            // The original failure is preserved, not replaced, so
+            // existing handling still applies once unwrapped.
+            expect(e.cause, isA<ApiException>());
+            expect((e.cause as ApiException).statusCode, 500);
+          }
+        },
+      );
+
+      test(
+        'a failure BEFORE the reservation is not wrapped',
+        () async {
+          // There is nothing to resume, and dressing it as resumable
+          // would invite a retry that cannot work.
+          final api = _FakeApi();
+          when(() => api.info(any())).thenAnswer(
+            (_) async => const DropUploadInfo(
+              open: false,
+              maxBytes: 10 * 1024 * 1024,
+              passwordRequired: true,
+            ),
+          );
+
+          await expectLater(
+            build(api).upload(
+              dropId: 'd-1',
+              password: 'pw',
+              source: _MemorySource(const [1, 2, 3]),
+              dropKey: owner.identityPublic,
+            ),
+            throwsA(isA<DropClosedException>()),
+          );
+        },
+      );
     },
     skip: skipReason,
   );
