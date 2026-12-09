@@ -304,6 +304,10 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
       _files = picked;
       _results.clear();
       _error = null;
+      // Reset, or a smaller second selection inherits an index into the
+      // first. Two files then one file left `_current` at 1 against a
+      // list of length 1.
+      _current = 0;
     });
   }
 
@@ -336,6 +340,12 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
       _busy = true;
       _error = null;
       _results.clear();
+      // Before the awaits below, not inside the loop. `_busy` turns the
+      // progress line on immediately, and the service lookup and the
+      // info call both suspend before the loop makes its first
+      // assignment — so a frame renders against whatever `_current`
+      // was left at.
+      _current = 0;
     });
 
     // Checked once, up front. Each file still fails individually if the
@@ -681,12 +691,11 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              '${switch (_phase) {
-                DropUploadPhase.encrypting => 'Encrypting',
-                DropUploadPhase.uploading => 'Uploading',
-                DropUploadPhase.done => 'Finishing',
-              }} ${_files.length > 1 ? '${_current + 1} of ${_files.length} ' : ''}'
-              '— ${_files[_current].name}',
+              dropProgressLabel(
+                phase: _phase,
+                current: _current,
+                names: [for (final f in _files) f.name],
+              ),
               style: text.bodySmall,
             ),
           ] else ...[
@@ -911,6 +920,39 @@ class _AttributionNote extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The progress line under the bar, built so that it cannot throw.
+///
+/// `_current` is state that outlives a single selection. It is reset in
+/// both places that start a run now, but this exists because the cost
+/// of being wrong is out of all proportion to the mistake: an index
+/// error here is thrown during build, so one stale integer replaces the
+/// whole page with a red screen. The page in question is shown to
+/// someone who followed a link from an email, has never heard of us,
+/// and is holding a document somebody is waiting for. They cannot tell
+/// a crashed widget from a service that does not work, and the file
+/// does not go.
+///
+/// So an index with no file behind it degrades to the phase on its own
+/// rather than reporting a name it cannot look up.
+///
+/// Takes names rather than files so it can be tested directly: the
+/// crash it exists to prevent was only reachable through a web-only
+/// file picker, which a widget test cannot drive.
+String dropProgressLabel({
+  required DropUploadPhase phase,
+  required int current,
+  required List<String> names,
+}) {
+  final verb = switch (phase) {
+    DropUploadPhase.encrypting => 'Encrypting',
+    DropUploadPhase.uploading => 'Uploading',
+    DropUploadPhase.done => 'Finishing',
+  };
+  if (current < 0 || current >= names.length) return verb;
+  final counter = names.length > 1 ? '${current + 1} of ${names.length} ' : '';
+  return '$verb $counter— ${names[current]}';
 }
 
 /// The references the owner asked for (ADR-0041 decision 3).
