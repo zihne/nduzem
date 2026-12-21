@@ -1,20 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:mime/mime.dart' show lookupMimeType;
 
 import '../../api/api_client.dart';
 import '../../api/users_api.dart';
 import '../../core/recipient_query.dart';
 import '../../crypto/fingerprint.dart';
-import '../../crypto/plaintext_source.dart';
+import 'mobile_file_picker.dart';
 import '../auth/auth_providers.dart';
 import '../history/transfer_history_entry.dart';
 import '../history/transfer_history_provider.dart';
@@ -120,8 +117,8 @@ class _SendScreenState extends ConsumerState<SendScreen> {
     try {
       final List<PickedFile> picked;
       try {
-        picked = kIsWeb ? await pickFilesWeb() : await _pickFilesMobile();
-      } on _PickError catch (exc) {
+        picked = kIsWeb ? await pickFilesWeb() : await pickFilesMobile();
+      } on PickFileError catch (exc) {
         if (mounted) setState(() => _error = exc.message);
         return;
       }
@@ -152,40 +149,6 @@ class _SendScreenState extends ConsumerState<SendScreen> {
   /// Mobile file pick via `file_picker`. `withData: false` so the
   /// plugin doesn't eagerly load bytes at pick time — the streaming
   /// send (ADR-0013) reads the file on demand.
-  Future<List<PickedFile>> _pickFilesMobile() async {
-    final res = await FilePicker.platform.pickFiles(
-      withData: false,
-      allowMultiple: true,
-    );
-    if (res == null || res.files.isEmpty) return const [];
-    final picked = <PickedFile>[];
-    for (final f in res.files) {
-      if (f.path == null) {
-        throw _PickError('Could not read "${f.name}" — no path was returned.');
-      }
-      final int size;
-      try {
-        size = await File(f.path!).length();
-      } on Object catch (exc) {
-        throw _PickError('Could not stat "${f.name}": $exc');
-      }
-      final mime = lookupMimeType(f.name);
-      picked.add(
-        PickedFile(
-          source: FilePlaintextSource(
-            path: f.path!,
-            filename: f.name,
-            lengthBytes: size,
-            mimeType: mime,
-          ),
-          name: f.name,
-          mime: mime,
-          length: size,
-        ),
-      );
-    }
-    return picked;
-  }
 
   /// Try the cache. Returns true when the recipient was resolved from it
   /// and no network lookup is needed.
@@ -1235,9 +1198,3 @@ class _BatchFilesSummary extends StatelessWidget {
 }
 
 /// User-facing pick failure. Thrown by [_pickFilesMobile] /
-/// [_pickFilesWeb] to short-circuit their loops with a message the
-/// send-screen surfaces via `_error`.
-class _PickError implements Exception {
-  const _PickError(this.message);
-  final String message;
-}

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -104,7 +105,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           dropId: state.pathParameters['dropId'] ?? '',
         ),
       ),
-      // The uploader's page (ADR-0040 phase 4b).
+      // The uploader's page (ADR-0040 phase 4b). **WEB ONLY.**
       //
       // The owner's identity key arrives as the `k` parameter of THIS
       // route, and the whole route lives in the URL fragment because
@@ -112,25 +113,50 @@ final routerProvider = Provider<GoRouter>((ref) {
       // transmit nothing after `#`, so `k` never reaches the server —
       // which is what stops a compromised server substituting its own
       // key and reading every upload. See `drop_link.dart`.
-      GoRoute(
-        path: '/drop/:dropId',
-        builder: (context, state) => DropUploadScreen(
-          dropId: state.pathParameters['dropId'] ?? '',
-          dropKeyParam: state.uri.queryParameters['k'],
-          versionParam: state.uri.queryParameters['v'],
-          // Absent on most links: attribution is off by default
-          // (ADR-0041 decision 2). Present, it is only readable with
-          // the drop password, so it reaches the screen as an opaque
-          // string and stays opaque until the uploader types one.
-          attrParam: state.uri.queryParameters['a'],
-          // The reference labels the owner asked for, if any
-          // (ADR-0041 decision 3). Plaintext, unlike `a`, because the
-          // uploader has to see the form before they have typed
-          // anything — and it is in the fragment, so the server still
-          // never learns the firm's workflow.
-          fieldsParam: state.uri.queryParameters['f'],
+      //
+      // That design is also why this route cannot exist on iOS or
+      // Android, and why it must not be compiled into those builds.
+      //
+      // A universal link or App Link is matched on the URL **path**. A
+      // drop link's path is `/` — everything identifying the route sits
+      // after the `#`, where it has to stay. So there is no path to
+      // claim in the apple-app-site-association file short of claiming
+      // the whole site, and no drop link can ever open the app.
+      // Nothing inside the app navigates here either: the owner's
+      // screens go to `/drops` and `/drops/:dropId`.
+      //
+      // Registered unconditionally, this shipped a complete upload
+      // screen inside the iOS binary that no user could reach, whose
+      // one control did nothing because `_pick` returned early off the
+      // web. App Review rejected the submission under guideline 5.6,
+      // "features that appear to have been intentionally hidden". That
+      // is a fair description of what was there, however innocently it
+      // got there: a shared Flutter codebase compiled for two targets.
+      //
+      // `kIsWeb` is a compile-time constant, so on mobile this entry is
+      // const-folded away and `DropUploadScreen` is tree-shaken out
+      // with it. The iOS build now contains no upload page at all,
+      // which is a claim that can be checked rather than argued.
+      if (kIsWeb)
+        GoRoute(
+          path: '/drop/:dropId',
+          builder: (context, state) => DropUploadScreen(
+            dropId: state.pathParameters['dropId'] ?? '',
+            dropKeyParam: state.uri.queryParameters['k'],
+            versionParam: state.uri.queryParameters['v'],
+            // Absent on most links: attribution is off by default
+            // (ADR-0041 decision 2). Present, it is only readable with
+            // the drop password, so it reaches the screen as an opaque
+            // string and stays opaque until the uploader types one.
+            attrParam: state.uri.queryParameters['a'],
+            // The reference labels the owner asked for, if any
+            // (ADR-0041 decision 3). Plaintext, unlike `a`, because the
+            // uploader has to see the form before they have typed
+            // anything — and it is in the fragment, so the server still
+            // never learns the firm's workflow.
+            fieldsParam: state.uri.queryParameters['f'],
+          ),
         ),
-      ),
       GoRoute(
         path: '/settings',
         builder: (_, __) => const SettingsScreen(),

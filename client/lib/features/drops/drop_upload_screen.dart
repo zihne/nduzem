@@ -12,6 +12,7 @@ import '../../crypto/envelope.dart';
 import '../../widgets/max_width_content.dart';
 import '../../widgets/nduzem_mark.dart';
 import '../auth/auth_providers.dart';
+import '../transfers/mobile_file_picker.dart';
 import '../transfers/picked_file.dart';
 import '../transfers/web_file_picker.dart';
 import 'drop_fields.dart';
@@ -309,8 +310,17 @@ class _DropUploadScreenState extends ConsumerState<DropUploadScreen> {
   }
 
   Future<void> _pick() async {
-    if (!kIsWeb) return;
-    final picked = await pickFilesWeb();
+    // Both platforms, which was not always true. This returned early on
+    // anything but web, leaving an enabled button that did nothing on
+    // iOS and Android — see `mobile_file_picker.dart` for what that
+    // cost at App Review.
+    final List<PickedFile> picked;
+    try {
+      picked = kIsWeb ? await pickFilesWeb() : await pickFilesMobile();
+    } on PickFileError catch (exc) {
+      if (mounted) setState(() => _error = exc.message);
+      return;
+    }
     if (picked.isEmpty || !mounted) return;
     setState(() {
       _files = picked;
