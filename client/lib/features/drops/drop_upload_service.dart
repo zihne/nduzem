@@ -178,8 +178,22 @@ class DropUploadService {
     final ephemeral = _keys.generate();
 
     // K_file, and the suite's derived header/body keys.
+    //
+    // Suite 2, matching `transfer_service.dart`. This path wrote suite 1
+    // until 2026-12-27, which was an oversight rather than a decision:
+    // suite 2 shipped on 2026-08-04 and the drop uploader was written on
+    // 2026-10-16, two and a half months later, reaching for the enum's
+    // first value. Suite 1 is not known to be breakable, but "one key,
+    // two constructions" is a property you have to argue your way out of
+    // (see `suite.dart`), and of all the paths to leave resting on that
+    // argument this was the worst one: the sender has no account and the
+    // fragment key is handed to strangers.
+    //
+    // Nothing already uploaded is affected. Every envelope carries its
+    // own suite and every recipient path dispatches on it, so suite-1
+    // drops keep opening (server ADR-0042 decision 3).
     final fileKey = _fileCrypto.generateFileKey();
-    const suite = CryptoSuite.classical;
+    const suite = CryptoSuite.classicalSplitKeys;
     final suiteKeys = SuiteKeys.derive(_sodium, fileKey, suite);
 
     // Sealed to the key from the FRAGMENT. This single line is why the
