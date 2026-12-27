@@ -172,9 +172,18 @@ void main() async {
 
         // And that key opens the header, so the envelope is coherent
         // rather than merely well-formed.
+        //
+        // Via the suite's derived header key, not K_file itself. Passing
+        // K_file straight in worked only while suite 1 handed the same
+        // key to both primitives; under suite 2 the header and body keys
+        // are separate, which is the whole point of the suite.
         final meta = envelope.openEncHeader(
           encHeader: base64Decode(headerB64!),
-          fileKey: fileKey,
+          fileKey: SuiteKeys.derive(
+            sodium,
+            fileKey,
+            CryptoSuite.classicalSplitKeys,
+          ).headerKey,
         );
         expect(meta.filename, 'passport.pdf');
 
@@ -524,7 +533,7 @@ void main() async {
             fileKey: SuiteKeys.derive(
               sodium,
               fileKey,
-              CryptoSuite.classical,
+              CryptoSuite.classicalSplitKeys,
             ).headerKey,
           );
           expect(meta.filename, 'passport.pdf');
@@ -620,7 +629,7 @@ void main() async {
             fileKey: SuiteKeys.derive(
               sodium,
               fileKey,
-              CryptoSuite.classical,
+              CryptoSuite.classicalSplitKeys,
             ).headerKey,
           );
           expect(meta.filename, 'passport.pdf');
@@ -683,7 +692,7 @@ void main() async {
             fileKey: SuiteKeys.derive(
               sodium,
               fileKey,
-              CryptoSuite.classical,
+              CryptoSuite.classicalSplitKeys,
             ).headerKey,
           );
           expect(meta.filename, 'passport.pdf');

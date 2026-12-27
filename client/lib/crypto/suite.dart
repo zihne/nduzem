@@ -1,9 +1,21 @@
 /// Crypto-suite versioning (spec §2.6).
 ///
 /// Every envelope carries a `crypto_suite` identifier so a future
-/// suite (e.g. hybrid X25519 + ML-KEM PQC) can coexist with existing
-/// ciphertext. The v1 client only knows suite 1; any envelope carrying
-/// an unknown suite MUST fail closed rather than silently mis-decrypt.
+/// suite can coexist with existing ciphertext. Any envelope carrying an
+/// unknown suite MUST fail closed rather than silently mis-decrypt.
+///
+/// This client knows suites 1 and 2, both classical. Suite 3 is reserved
+/// for the hybrid X25519 + ML-KEM construction and is not implemented on
+/// either side; see server ADR-0042 decision 2. An earlier version of
+/// this docstring said the client "only knows suite 1", which stopped
+/// being true the day `classicalSplitKeys` was added below it.
+///
+/// What this client WRITES is suite 2 on every path, as of 2026-12-27:
+/// app mode and link mode (`transfer_service.dart`) and drop uploads
+/// (`drop_upload_service.dart`). Drop uploads wrote suite 1 until that
+/// date, which was an oversight rather than a decision. Reading
+/// dispatches on the envelope's own suite everywhere, so suite-1
+/// envelopes written before then keep opening.
 enum CryptoSuite {
   /// suite=1: classical — X25519 (identity) + Ed25519 (signing) +
   /// XChaCha20-Poly1305 (secretstream). Ships in v1.
@@ -29,7 +41,13 @@ enum CryptoSuite {
 
   const CryptoSuite(this.wireValue);
 
-  /// The integer that travels on the wire. Matches the backend enum.
+  /// The integer that travels on the wire.
+  ///
+  /// There is no backend enum to match, which this comment used to
+  /// claim. The server takes `crypto_suite` as a plain integer and
+  /// validates the range in `app/schemas/crypto_suite.py`; nothing
+  /// cross-checks that range against the values below, so the two can
+  /// drift and only a broken recipient would reveal it.
   final int wireValue;
 
   /// Parse from the wire. Unknown values throw — see the file docstring

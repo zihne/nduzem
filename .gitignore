@@ -30,6 +30,14 @@ client/ios/Flutter/Flutter.framework/
 client/ios/Flutter/Flutter.podspec
 client/ios/Runner/GeneratedPluginRegistrant.*
 
+# Unpacked .ipa contents. An .ipa is a zip whose internal layout is
+# `Payload/Runner.app/...`, so unzipping one from `client/` drops that
+# tree at client/Payload/ -- outside the ignored build/ directory, which
+# is why it showed up as untracked rather than being covered already.
+# It is pure build output: reproducible with `unzip` from
+# client/build/ios/ipa/*.ipa, which build/ already ignores.
+client/Payload/
+
 # Android
 client/android/.gradle/
 client/android/local.properties
