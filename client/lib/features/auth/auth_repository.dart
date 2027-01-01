@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../../api/api_client.dart';
 import '../../api/auth_api.dart';
+import '../../api/orgs_api.dart';
 import '../../api/users_api.dart';
 import '../../crypto/fingerprint.dart';
 import '../../crypto/jwt.dart';
@@ -22,19 +23,22 @@ import '../../storage/secure_storage.dart';
 /// Screens don't touch [SecureStore] or the crypto layer directly; they
 /// call this repository and observe the exposed [AuthSession] via the
 /// Riverpod provider (see [auth_providers.dart]).
-class AuthRepository implements TokenSource {
+class AuthRepository implements TokenSource, OrgContext {
   AuthRepository({
     required AuthApi api,
     required UsersApi usersApi,
+    required OrgsApi orgsApi,
     required SecureStore storage,
     required KeypairGenerator keys,
   })  : _api = api,
         _usersApi = usersApi,
+        _orgsApi = orgsApi,
         _storage = storage,
         _keys = keys;
 
   final AuthApi _api;
   final UsersApi _usersApi;
+  final OrgsApi _orgsApi;
   final SecureStore _storage;
   final KeypairGenerator _keys;
 
@@ -42,6 +46,11 @@ class AuthRepository implements TokenSource {
   // on every request. Warmed by [restoreSession].
   String? _accessCache;
   String? _refreshCache;
+
+  // Same reasoning as the token caches above: [readActiveOrgId] is on
+  // the hot path of every authenticated request, and a keystore read
+  // per request is not free on Android.
+  String? _activeOrgCache;
 
   // --- session state -------------------------------------------------------
 
@@ -76,9 +85,12 @@ class AuthRepository implements TokenSource {
       final mfa = await _storage.read(SecureStore.kMfaEnabled);
       final email = await _storage.read(SecureStore.kEmail);
       final handle = await _storage.read(SecureStore.kHandle);
+      final orgId = await _storage.read(SecureStore.kActiveOrgId);
+      final orgName = await _storage.read(SecureStore.kActiveOrgName);
       if (userId == null || access == null || refresh == null) return null;
       _accessCache = access;
       _refreshCache = refresh;
+      _activeOrgCache = orgId;
       return AuthSession(
         userId: userId,
         email: email,
@@ -87,6 +99,12 @@ class AuthRepository implements TokenSource {
         // Legacy sessions from before M2.5 won't have the key set —
         // default to false; the next successful login/enrol updates it.
         mfaEnabled: mfa == 'true',
+        // Restored from storage rather than re-fetched, so the FIRST
+        // request after a cold start already carries the right
+        // `X-Org-Id`. `refreshMe` re-derives it from the server a
+        // moment later and corrects any drift.
+        orgId: orgId,
+        orgName: orgName,
       );
     } on PlatformException catch (exc) {
       if (!_isSecureStorageDecryptCorruption(exc)) rethrow;
@@ -101,6 +119,7 @@ class AuthRepository implements TokenSource {
       );
       _accessCache = null;
       _refreshCache = null;
+      _activeOrgCache = null;
       await _storage.resetOnCorruption();
       return null;
     }
@@ -152,7 +171,7 @@ class AuthRepository implements TokenSource {
     } else {
       await _storage.delete(SecureStore.kHandle);
     }
-    return baseline.copyWith(
+    final refreshed = baseline.copyWith(
       email: me.email,
       handle: me.handle,
       // Re-derived, not carried over. The fingerprint is a pure function
@@ -178,6 +197,45 @@ class AuthRepository implements TokenSource {
       emailVerified: me.emailVerified,
       erasedAt: me.erasedAt,
     );
+
+    // Org context rides along with the rest of the server's truth
+    // (M-org-1a item 4), because this is the one method every caller
+    // already uses to re-sync a session after register, login, restore
+    // and cold start — and a membership that changed server-side has
+    // the same shape of staleness as an email verified on another
+    // device.
+    //
+    // Two conditions, both guarding against calling an endpoint that
+    // cannot usefully answer:
+    //
+    //   - UNVERIFIED accounts are skipped. `GET /v1/orgs` is behind
+    //     `VerifiedUserDep`, so it would 403, and that 403 means "not
+    //     verified yet", not "no orgs" — interpreting it as the latter
+    //     would silently drop org mode for anyone who happens to call
+    //     this before confirming their address.
+    //   - ERASED accounts are skipped. The session is on its way to a
+    //     tombstone screen; there is nothing to bill and nothing to
+    //     show.
+    if (!refreshed.emailVerified || refreshed.erasedAt != null) {
+      return refreshed;
+    }
+    try {
+      return await syncOrgContext(refreshed);
+    } on ApiException catch (exc) {
+      // Deliberately swallowed, and the existing context is KEPT rather
+      // than cleared. A failed org lookup is not evidence that the
+      // membership ended — the network is the likelier explanation —
+      // and clearing on a transient error would silently move a firm's
+      // sends onto an employee's personal balance.
+      developer.log(
+        'Org context sync failed (${exc.statusCode}); keeping the '
+        'previous org context. Sends stay billed to '
+        '${refreshed.orgName ?? "the personal account"}.',
+        name: 'AuthRepository.refreshMe',
+        error: exc,
+      );
+      return refreshed;
+    }
   }
 
   /// Derive this user's fingerprint from their stored public keys.
@@ -447,6 +505,7 @@ class AuthRepository implements TokenSource {
   Future<void> signOut() async {
     _accessCache = null;
     _refreshCache = null;
+    _activeOrgCache = null;
     await _storage.purgeSession();
   }
 
@@ -455,6 +514,150 @@ class AuthRepository implements TokenSource {
   @override
   Future<String?> readAccessToken() async {
     return _accessCache ?? await _storage.read(SecureStore.kAccessToken);
+  }
+
+  // --- OrgContext for ApiClient (M-org-1a item 4) --------------------------
+
+  @override
+  Future<String?> readActiveOrgId() async {
+    return _activeOrgCache ?? await _storage.read(SecureStore.kActiveOrgId);
+  }
+
+  /// Re-derive which organisation this device acts for, from the server.
+  ///
+  /// **A USER CHOICE OUTRANKS THE DEFAULT (M-org-1a item 5).** This ran
+  /// on every `refreshMe` and derived the context purely from the
+  /// membership list, which made a switcher impossible to build on top
+  /// of: a member of one org who chose personal mode would be put back
+  /// into org mode by the next refresh, and their next send billed to
+  /// the firm with the home card still cheerfully saying so. The stored
+  /// preference ([SecureStore.kOrgContextPref]) is therefore consulted
+  /// first, and only the absence of one falls through to a default.
+  ///
+  /// The rule, and the reasoning for each branch:
+  ///
+  ///   - **Preference names an org we are no longer in** → drop the
+  ///     preference and carry on as if there were none. This is the
+  ///     removed-from-the-org path, and it matters for more than
+  ///     tidiness: a stale `X-Org-Id` 403s every authenticated request,
+  ///     so leaving it in place is the difference between a working app
+  ///     and a broken one. Falling through in the SAME pass rather than
+  ///     waiting for the next one keeps the outcome deterministic —
+  ///     otherwise a member removed from A while still in B lands in
+  ///     personal mode now and in B one refresh later, for no reason a
+  ///     user could follow.
+  ///   - **Preference says personal** → personal mode, whatever the
+  ///     memberships say. This is the whole point of the key.
+  ///   - **Preference names an org we are still in** → that org, even
+  ///     when there are several. The user said so.
+  ///   - **No preference, exactly one membership** → adopt it. A firm's
+  ///     staff belong to one org, and making each of them pick it out
+  ///     of a list of one is not a choice, it is a chore. The send
+  ///     screen states the consequence, which is what makes an
+  ///     automatic default defensible rather than a trap.
+  ///   - **No preference, several memberships** → keep the current one
+  ///     if it is still a membership, otherwise personal. Guessing
+  ///     which of two firms to bill is worse than billing the person
+  ///     and letting them tell us.
+  ///
+  /// Returns the session with [AuthSession.orgId] / [AuthSession.orgName]
+  /// brought in line, and persists both so a cold start is already
+  /// correct before this runs again.
+  Future<AuthSession> syncOrgContext(AuthSession baseline) async {
+    final orgs = await _orgsApi.myOrgs();
+
+    var pref = await _storage.read(SecureStore.kOrgContextPref);
+    if (pref != null &&
+        pref != SecureStore.orgContextPersonal &&
+        !orgs.any((org) => org.orgId == pref)) {
+      await _storage.delete(SecureStore.kOrgContextPref);
+      pref = null;
+    }
+
+    OrgSummary? chosen;
+    // Whether to fall through to the default. Tracked explicitly rather
+    // than inferred from `chosen == null`, because "no org" and "no
+    // choice" are different states that both leave `chosen` null, and
+    // conflating them is how an unrecognised preference would silently
+    // become personal mode.
+    var applyDefault = false;
+
+    if (pref == SecureStore.orgContextPersonal) {
+      chosen = null;
+    } else if (pref != null) {
+      for (final org in orgs) {
+        if (org.orgId == pref) {
+          chosen = org;
+          break;
+        }
+      }
+      // Unreachable by the cleanup above, which drops a preference
+      // naming an org we are not in — so this is the corrupt-storage
+      // case, or a future sentinel this build does not know. Fall back
+      // to the DEFAULT, not to personal: the user never chose personal,
+      // and inferring consent to a billing change from a byte we cannot
+      // parse is exactly the wrong direction.
+      applyDefault = chosen == null;
+    } else {
+      applyDefault = true;
+    }
+
+    if (applyDefault) {
+      if (orgs.length == 1) {
+        chosen = orgs.single;
+      } else if (orgs.length > 1) {
+        for (final org in orgs) {
+          if (org.orgId == baseline.orgId) {
+            chosen = org;
+            break;
+          }
+        }
+      }
+    }
+
+    return _persistOrgContext(baseline, chosen);
+  }
+
+  /// Act for [org] from now on, or for nobody but yourself when it is
+  /// null. The switcher's one entry point.
+  ///
+  /// Takes an [OrgSummary] rather than a bare id so the caller cannot
+  /// invent one: every value it accepts came from `GET /v1/orgs`, and a
+  /// context the server does not agree with 403s *every* authenticated
+  /// request rather than failing locally where it could be explained.
+  ///
+  /// Writes the preference as well as the context, so the next
+  /// [syncOrgContext] honours it instead of undoing it.
+  Future<AuthSession> setOrgContext(
+    AuthSession baseline,
+    OrgSummary? org,
+  ) async {
+    await _storage.write(
+      SecureStore.kOrgContextPref,
+      org?.orgId ?? SecureStore.orgContextPersonal,
+    );
+    return _persistOrgContext(baseline, org);
+  }
+
+  /// Persist [chosen] as the acting context and mirror it into the
+  /// session. Shared by [syncOrgContext] and [setOrgContext] so the
+  /// in-memory cache, the two storage keys and the returned session can
+  /// never disagree — three places to forget in two code paths was one
+  /// too many.
+  Future<AuthSession> _persistOrgContext(
+    AuthSession baseline,
+    OrgSummary? chosen,
+  ) async {
+    if (chosen == null) {
+      _activeOrgCache = null;
+      await _storage.delete(SecureStore.kActiveOrgId);
+      await _storage.delete(SecureStore.kActiveOrgName);
+      return baseline.copyWith(clearOrg: true);
+    }
+    _activeOrgCache = chosen.orgId;
+    await _storage.write(SecureStore.kActiveOrgId, chosen.orgId);
+    await _storage.write(SecureStore.kActiveOrgName, chosen.name);
+    return baseline.copyWith(orgId: chosen.orgId, orgName: chosen.name);
   }
 
   /// Non-null while a refresh is in flight. See [refreshAccessToken].
@@ -740,6 +943,7 @@ class AuthRepository implements TokenSource {
     final receipt = await _usersApi.eraseAccount(password: password);
     _accessCache = null;
     _refreshCache = null;
+    _activeOrgCache = null;
     await _storage.purgeAll();
     return receipt;
   }
@@ -867,6 +1071,8 @@ class AuthSession {
     required this.mfaEnabled,
     this.emailVerified = false,
     this.erasedAt,
+    this.orgId,
+    this.orgName,
   });
   final String userId;
 
@@ -898,6 +1104,28 @@ class AuthSession {
   /// local session data instead of attempting normal navigation.
   final DateTime? erasedAt;
 
+  /// The organisation this device is acting for, or null for personal
+  /// mode (M-org-1a item 4).
+  ///
+  /// When set, every authenticated request carries `X-Org-Id` and sends
+  /// are billed to the org's balance instead of the user's. Derived from
+  /// `GET /v1/orgs` by [syncOrgContext], never chosen by the user in
+  /// this slice — the switcher is still gated on a design partner.
+  final String? orgId;
+
+  /// The active organisation's display name. Cached alongside [orgId]
+  /// only so the UI can name the account a send will be billed to
+  /// without a round trip on cold start.
+  ///
+  /// Carried separately rather than fetched on demand because the thing
+  /// it guards against is a silent change of who pays: a member of one
+  /// org is enrolled automatically, so if nothing on screen says
+  /// "Rickert LLP", the first they learn of it is an invoice.
+  final String? orgName;
+
+  /// True when this device is acting for an organisation.
+  bool get isActingForOrg => orgId != null;
+
   AuthSession copyWith({
     String? userId,
     String? email,
@@ -906,6 +1134,14 @@ class AuthSession {
     bool? mfaEnabled,
     bool? emailVerified,
     DateTime? erasedAt,
+    String? orgId,
+    String? orgName,
+    // `copyWith` cannot express "set this back to null" through a
+    // nullable parameter, and leaving the org out of personal mode is
+    // exactly the transition that has to work: a member removed from
+    // their firm must stop sending `X-Org-Id`, or every request 403s.
+    // Hence an explicit flag rather than a sentinel value.
+    bool clearOrg = false,
   }) =>
       AuthSession(
         userId: userId ?? this.userId,
@@ -915,6 +1151,8 @@ class AuthSession {
         mfaEnabled: mfaEnabled ?? this.mfaEnabled,
         emailVerified: emailVerified ?? this.emailVerified,
         erasedAt: erasedAt ?? this.erasedAt,
+        orgId: clearOrg ? null : (orgId ?? this.orgId),
+        orgName: clearOrg ? null : (orgName ?? this.orgName),
       );
 }
 

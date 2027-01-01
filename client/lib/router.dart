@@ -18,6 +18,8 @@ import 'features/auth/verify_email_screen.dart';
 import 'features/billing/paywall_screen.dart';
 import 'features/history/transfer_history_screen.dart';
 import 'features/home/home_screen.dart';
+import 'features/orgs/org_invite_screen.dart';
+import 'features/orgs/team_screen.dart';
 import 'features/transfers/batch_send_screen.dart';
 import 'features/settings/delete_account_screen.dart';
 import 'features/drops/drop_arrivals_screen.dart';
@@ -39,9 +41,48 @@ import 'features/verify_contact/verify_contact_screen.dart';
 ///     pre-auth surfaces)
 ///   - authenticated user hitting `/login` or `/register` → `/`
 ///
-/// Deep links land on `/verify-email?user_id=…&token=…` (M1.5) or
-/// `/password-reset?user_id=…&token=…` (M1.7). Both custom-scheme and
-/// universal / app-link URIs converge here.
+/// Deep links land on `/verify-email?user_id=…&token=…` (M1.5),
+/// `/password-reset?user_id=…&token=…` (M1.7) or
+/// `/org-invite?token=…` (M-org-1a). All of them, custom-scheme and
+/// universal / app-link alike, converge here.
+/// Paths a signed-out visitor is allowed to reach.
+///
+/// An allowlist, so the default for any new route is "requires a
+/// session" — the safe direction. Pulled out of the redirect closure so
+/// it can be tested directly: it decides which screens skip the login
+/// gate, and until M-org-1a it had no test at all, which is how
+/// `/org-invite` came to be mailed out before it was on the list.
+///
+/// A path missing from here does not fail loudly. It silently becomes
+/// the login screen, so a deep link that should open a document or an
+/// invitation instead looks like a prompt to sign in — with, in the
+/// invitation case, nothing to sign in with.
+bool isPreAuthSurface(String path) {
+  return path == '/login' ||
+      path == '/register' ||
+      path == '/login/totp' ||
+      path == '/verify-email' ||
+      path == '/password-reset' ||
+      // An org invitation is reachable with no session, by necessity
+      // (M-org-1a item 4). The common invitee has no account at all —
+      // that is the whole point of inviting a firm's staff — so
+      // bouncing them to /login would make the invitation look like a
+      // login page and leave them with nothing to sign in WITH. The
+      // screen itself says what they have been invited to and offers
+      // the two ways in.
+      path == '/org-invite' ||
+      // Link-mode receive is unauthenticated by design (ADR-0010).
+      // Signed-out users tapping a share link must be able to land on
+      // the receive screen without a login detour.
+      path.startsWith('/r/') ||
+      // A file-drop upload is unauthenticated by design (ADR-0040):
+      // the whole feature exists so someone WITHOUT an account can send
+      // a document. Bouncing them to /login would defeat it, and would
+      // do so silently — the link would simply appear to be a login
+      // page.
+      path.startsWith('/drop/');
+}
+
 final routerProvider = Provider<GoRouter>((ref) {
   final refresh = _AuthRefreshListenable(ref);
   return GoRouter(
@@ -56,22 +97,7 @@ final routerProvider = Provider<GoRouter>((ref) {
       final isSignedIn = session.value != null;
       final path = state.uri.path;
 
-      final atAuthSurface = path == '/login' ||
-          path == '/register' ||
-          path == '/login/totp' ||
-          path == '/verify-email' ||
-          path == '/password-reset' ||
-          // Link-mode receive is unauthenticated by design (ADR-0010).
-          // Signed-out users tapping a share link must be able to
-          // land on the receive screen without a login detour.
-          path.startsWith('/r/') ||
-          // A file-drop upload is unauthenticated by design (ADR-0040):
-          // the whole feature exists so someone WITHOUT an account can
-          // send a document. Bouncing them to /login would defeat it,
-          // and would do so silently — the link would simply appear to
-          // be a login page.
-          path.startsWith('/drop/');
-      if (!isSignedIn && !atAuthSurface) return '/login';
+      if (!isSignedIn && !isPreAuthSurface(path)) return '/login';
       if (isSignedIn && (path == '/login' || path == '/register')) return '/';
       return null;
     },
@@ -184,6 +210,18 @@ final routerProvider = Provider<GoRouter>((ref) {
           );
         },
       ),
+      // M-org-1a org invitation. The server mails
+      // `/org-invite?token=…`; the token is the only parameter, so the
+      // org name and the invited address come from the preview call
+      // rather than the URL. That keeps one copy of those facts instead
+      // of two that can disagree, and keeps an email address out of a
+      // URL that lands in browser history (§4.1, ADR-0022).
+      GoRoute(
+        path: '/org-invite',
+        builder: (context, state) => OrgInviteScreen(
+          token: state.uri.queryParameters['token'] ?? '',
+        ),
+      ),
       GoRoute(
         path: '/mfa/enroll',
         builder: (_, __) => const TotpEnrollScreen(),
@@ -211,6 +249,15 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/history',
         builder: (_, __) => const TransferHistoryScreen(),
+      ),
+      // Managing an organisation's people (M-org-1a item 5). NOT on the
+      // pre-auth allowlist: it acts on the signed-in account's active
+      // org context, so there is nothing for a signed-out visitor to
+      // see. It takes no org in the path for the same reason — a second
+      // way to choose an org would be a second source of truth.
+      GoRoute(
+        path: '/team',
+        builder: (_, __) => const TeamScreen(),
       ),
       GoRoute(
         path: '/receive/:transferId',

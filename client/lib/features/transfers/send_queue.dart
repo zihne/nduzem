@@ -226,6 +226,24 @@ class SendQueueController extends Notifier<SendQueueState?> {
     final cancel = CancelToken();
     final startSnapshot = state;
     if (startSnapshot == null) return;
+    // RESOLVED, not `.valueOrNull`. An AsyncNotifier reads as null
+    // until its build() completes, and a null here is indistinguishable
+    // from personal mode — so an unresolved session would write a
+    // receipt saying "personal" for a transfer the server billed to the
+    // firm. A receipt that contradicts the invoice is worse than no
+    // receipt. Caught by the send-queue test, which starts with a fresh
+    // container exactly as a cold start does.
+    //
+    // Guarded because the alternative is worse in the other direction:
+    // a session provider in an error state would otherwise turn a
+    // SUCCESSFUL upload into a visible failure at the moment it is
+    // being recorded.
+    String? orgAtSend;
+    try {
+      orgAtSend = (await ref.read(authSessionProvider.future))?.orgName;
+    } on Object {
+      orgAtSend = null;
+    }
     state = startSnapshot.copyWith(
       currentIndex: index,
       items: _updateItem(
@@ -306,6 +324,11 @@ class SendQueueController extends Notifier<SendQueueState?> {
                   : startSnapshot.recipientLabel,
               maxDownloads: 1,
               hasPassword: false,
+              // Same reasoning as send_screen.dart: the queue can run
+              // for a long time, so the receipt records the context the
+              // send was made under, not whatever is current when the
+              // entry is written.
+              orgName: orgAtSend,
             ),
           );
     } on SendCancelledException {

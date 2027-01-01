@@ -182,22 +182,44 @@ abstract class TokenSource {
   Future<String?> refreshAccessToken();
 }
 
+/// Supplies the organisation a request should be charged to, if any
+/// (M-org-1a item 4).
+///
+/// Separate from [TokenSource] because the two answer different
+/// questions — *who is calling* versus *which account pays* — and
+/// because only one of them has a refresh story. [AuthRepository]
+/// implements both.
+///
+/// Returning null means personal mode, and that is the default
+/// everywhere: an [ApiClient] built without an [OrgContext] sends no
+/// `X-Org-Id` at all and behaves exactly as it did before this existed.
+abstract class OrgContext {
+  /// The active org's id, or null for personal mode.
+  Future<String?> readActiveOrgId();
+}
+
 /// Minimal typed wrapper over `package:http`. Handles:
 ///
 ///   - joining the configured base URL to relative paths
 ///   - JSON encoding + decoding
 ///   - `Authorization: Bearer …` injection when a token is present
+///   - `X-Org-Id` injection when an [OrgContext] names an active org
 ///   - one-shot retry on 401 through [TokenSource.refreshAccessToken]
 ///   - non-2xx / non-JSON responses funneled through [ApiException]
 class ApiClient {
   ApiClient({
     required this.config,
     required this.tokenSource,
+    this.orgContext,
     http.Client? httpClient,
   }) : _http = httpClient ?? http.Client();
 
   final AppConfig config;
   final TokenSource tokenSource;
+
+  /// Null in personal-only builds and in most tests. See [OrgContext].
+  final OrgContext? orgContext;
+
   final http.Client _http;
 
   /// GET/POST/DELETE — one helper each — return the decoded JSON body.
@@ -217,6 +239,16 @@ class ApiClient {
     bool authed = false,
   }) =>
       _send('PUT', path, body: body, authed: authed);
+
+  /// PATCH, for partial updates. Added for the org member role change
+  /// (M-org-1a item 5), which is a PATCH because it sets one field and
+  /// a PUT would imply the caller had sent the whole membership.
+  Future<Map<String, dynamic>> patch(
+    String path, {
+    Map<String, dynamic>? body,
+    bool authed = false,
+  }) =>
+      _send('PATCH', path, body: body, authed: authed);
 
   /// DELETE takes an optional body because some destructive endpoints
   /// re-authenticate. HTTP permits it and `http.Request` sends it; the
@@ -245,6 +277,15 @@ class ApiClient {
     if (authed) {
       final token = await tokenSource.readAccessToken();
       if (token != null) request.headers['authorization'] = 'Bearer $token';
+      // Org context rides ONLY on authenticated requests, and the
+      // restriction is not a tidiness choice. The server resolves
+      // `X-Org-Id` through `CurrentUserDep` and 403s a caller who is
+      // not a member, so attaching it to an unauthenticated route —
+      // a drop upload, a link receive, an invitation preview — could
+      // only ever break a path that is deliberately open to people
+      // with no account at all.
+      final orgId = await orgContext?.readActiveOrgId();
+      if (orgId != null) request.headers['x-org-id'] = orgId;
     }
 
     final response = await _dispatch(request);

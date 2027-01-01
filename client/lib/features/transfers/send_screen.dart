@@ -13,6 +13,7 @@ import '../../core/recipient_query.dart';
 import '../../crypto/fingerprint.dart';
 import 'mobile_file_picker.dart';
 import '../auth/auth_providers.dart';
+import '../orgs/org_context_banner.dart';
 import '../history/transfer_history_entry.dart';
 import '../history/transfer_history_provider.dart';
 import '../verify_contact/verified_contacts_repo.dart';
@@ -373,6 +374,30 @@ class _SendScreenState extends ConsumerState<SendScreen> {
     final router = GoRouter.of(context);
     final recipientLabel = _lookup.text.trim();
     final appConfig = ref.read(appConfigProvider);
+    // Captured HERE, with the other pre-async-gap reads, and not at the
+    // point the history entry is written: an upload can run for minutes,
+    // and the server attributes the transfer from the `X-Org-Id` sent
+    // with `/initiate`. Reading the context after the upload would let a
+    // switch made mid-send rewrite a receipt for something that already
+    // happened under the old one.
+    // RESOLVED, not `.valueOrNull`. An AsyncNotifier reads as null
+    // until its build() completes, and a null here is indistinguishable
+    // from personal mode — so an unresolved session would write a
+    // receipt saying "personal" for a transfer the server billed to the
+    // firm. A receipt that contradicts the invoice is worse than no
+    // receipt. Caught by the send-queue test, which starts with a fresh
+    // container exactly as a cold start does.
+    //
+    // Guarded because the alternative is worse in the other direction:
+    // a session provider in an error state would otherwise turn a
+    // SUCCESSFUL upload into a visible failure at the moment it is
+    // being recorded.
+    String? orgAtSend;
+    try {
+      orgAtSend = (await ref.read(authSessionProvider.future))?.orgName;
+    } on Object {
+      orgAtSend = null;
+    }
     try {
       final svc = await ref.read(transferServiceProvider.future);
       final result = await svc.send(
@@ -417,6 +442,7 @@ class _SendScreenState extends ConsumerState<SendScreen> {
               maxDownloads: result.mode == SendMode.link ? _maxDownloads : 1,
               hasPassword:
                   result.mode == SendMode.link && linkPassword.isNotEmpty,
+              orgName: orgAtSend,
             ),
           );
       if (!mounted) return;
@@ -569,6 +595,11 @@ class _SendScreenState extends ConsumerState<SendScreen> {
         padding: const EdgeInsets.all(16),
         child: ListView(
           children: [
+            // Which account this send is for, FIRST — above the file
+            // picker, because the attribution is part of the decision
+            // rather than a detail of it. Renders nothing for an account
+            // that belongs to no org (M-org-1a item 5).
+            const OrgContextBanner(),
             // Stage 1a: file pick
             const Text(
               'Choose a file',

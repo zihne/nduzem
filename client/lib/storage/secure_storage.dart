@@ -47,6 +47,57 @@ class SecureStore {
   static const String kHandle = 'auth.handle';
   static const String kFingerprint = 'auth.fingerprint';
   static const String kMfaEnabled = 'auth.mfa_enabled';
+  // Active organisation (M-org-1a item 4). When set, every
+  // authenticated request carries `X-Org-Id` and sends are billed to
+  // the org rather than to the user.
+  //
+  // SESSION state, not identity state, which is why both purge paths
+  // below clear it. Surviving a sign-out would mean a device still
+  // holding "this was acting for Rickert LLP" while a DIFFERENT account
+  // signs in — the server would 403 the stale header, correctly, and
+  // the user would see unexplained failures on every request. It costs
+  // one call to `GET /v1/orgs` to re-derive.
+  static const String kActiveOrgId = 'auth.active_org_id';
+  // The org's display name, cached only so the UI can say which account
+  // a send will be billed to without a round trip on cold start.
+  static const String kActiveOrgName = 'auth.active_org_name';
+  // What the USER chose, as distinct from what is currently in force
+  // above (M-org-1a item 5).
+  //
+  // The two are different things and conflating them is the bug this
+  // key exists to prevent. `kActiveOrgId` is derived state: every
+  // `refreshMe` re-derives it from `GET /v1/orgs`, so writing a choice
+  // there alone would be overwritten by the next refresh — a member of
+  // one org who switched to personal mode would be silently switched
+  // back, and their next send billed to the firm.
+  //
+  // Holds an org id, or the sentinel `personal`, or nothing at all.
+  // "Nothing at all" is NOT the same as `personal`: it means the user
+  // has never expressed a preference, which is what lets a first-time
+  // member of exactly one org be enrolled automatically while a member
+  // who deliberately left org mode stays out of it.
+  //
+  // Session state, cleared by both purge paths, for the same reason as
+  // the two keys above.
+  static const String kOrgContextPref = 'auth.org_context_pref';
+  /// Sentinel stored in [kOrgContextPref] for "personal mode, chosen
+  /// deliberately". Not a valid UUID, so it can never collide with an
+  /// org id.
+  static const String orgContextPersonal = 'personal';
+  // An invitation token whose flow is half-finished (M-org-1a item 4).
+  //
+  // Written when someone opens an invitation link while signed out,
+  // which is the COMMON case — the invitee usually has no account at
+  // all, so the next thing they do is register and confirm an email,
+  // and the token would otherwise be lost somewhere in that detour.
+  // The home screen reads it back and offers to finish the job.
+  //
+  // Cleared on accept, and on a token the server has rejected. Survives
+  // sign-out deliberately, unlike the org keys above: the invitation
+  // belongs to an ADDRESS, not to whichever session happens to be open,
+  // and signing out to sign back in as the invited person is exactly
+  // the path the 403-on-wrong-address case asks the user to take.
+  static const String kPendingInviteToken = 'org.pending_invite_token';
 
   // --- Legacy single-slot keypair slots (M1, pre-ADR-0011) --------------
   //
@@ -222,6 +273,9 @@ class SecureStore {
       delete(kAccessToken),
       delete(kRefreshToken),
       delete(kMfaEnabled),
+      delete(kActiveOrgId),
+      delete(kActiveOrgName),
+      delete(kOrgContextPref),
     ]);
   }
 
@@ -238,6 +292,9 @@ class SecureStore {
       delete(kHandle),
       delete(kFingerprint),
       delete(kMfaEnabled),
+      delete(kActiveOrgId),
+      delete(kActiveOrgName),
+      delete(kOrgContextPref),
     ];
     if (userId != null) {
       tasks.addAll([
