@@ -6,6 +6,8 @@ import 'package:go_router/go_router.dart';
 
 import '../../crypto/fingerprint.dart';
 import '../auth/auth_providers.dart';
+import '../../api/orgs_api.dart';
+import '../orgs/org_context_banner.dart';
 import '../../api/users_api.dart';
 import '../auth/auth_repository.dart';
 import 'fingerprint_qr_sheet.dart';
@@ -199,7 +201,15 @@ class HomeScreen extends ConsumerWidget {
                   _identityLine(data),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
+                // The shared banner, not a card of its own (M-org-1a
+                // item 5). It replaces one that only rendered while
+                // acting for an org, which could not show the state a
+                // switcher makes reachable: a MEMBER of an org who is
+                // deliberately sending as themselves. Showing nothing
+                // in that state is how somebody ends up unsure which
+                // account they are on.
                 const SizedBox(height: 12),
+                const OrgContextBanner(),
                 _PendingInviteCard(
                   token: ref.watch(pendingInviteTokenProvider).valueOrNull,
                 ),
@@ -240,6 +250,7 @@ class HomeScreen extends ConsumerWidget {
                   icon: const Icon(Icons.history),
                   label: const Text('Transfer history'),
                 ),
+                const _ManageTeamButton(),
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
                   onPressed: () => context.push('/paywall'),
@@ -556,6 +567,44 @@ class _FingerprintCard extends StatelessWidget {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// The way in to the Team screen, for an admin of the org currently
+/// being acted for (M-org-1a item 5).
+///
+/// Self-hiding, and hidden on exactly two grounds: not acting for an
+/// org, or acting for one as an ordinary member. The second is the
+/// interesting one — an org admin is an ORDINARY USER everywhere else
+/// in the app, so this must key off `OrgSummary.myRole` for the active
+/// org and never off the platform-admin flag on `/v1/users/me`.
+///
+/// Hiding it is a courtesy, not a control: every route behind the
+/// screen is gated server-side by `OrgAdminDep`.
+class _ManageTeamButton extends ConsumerWidget {
+  const _ManageTeamButton();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final session = ref.watch(authSessionProvider).valueOrNull;
+    final orgs = ref.watch(myOrgsProvider).valueOrNull ?? const <OrgSummary>[];
+    final activeId = session?.orgId;
+    if (activeId == null) return const SizedBox.shrink();
+
+    var isAdmin = false;
+    for (final org in orgs) {
+      if (org.orgId == activeId) isAdmin = org.isAdmin;
+    }
+    if (!isAdmin) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: OutlinedButton.icon(
+        onPressed: () => context.push('/team'),
+        icon: const Icon(Icons.group_outlined),
+        label: const Text('Team'),
       ),
     );
   }

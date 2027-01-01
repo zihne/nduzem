@@ -10,6 +10,8 @@ import 'package:nduzem/api/api_client.dart';
 import 'package:nduzem/api/users_api.dart';
 import 'package:nduzem/crypto/plaintext_source.dart';
 import 'package:nduzem/features/auth/auth_providers.dart';
+import 'package:nduzem/features/auth/auth_repository.dart';
+import 'package:nduzem/features/history/transfer_history_entry.dart';
 import 'package:nduzem/features/history/transfer_history_provider.dart';
 import 'package:nduzem/features/history/transfer_history_repository.dart';
 import 'package:nduzem/features/transfers/picked_file.dart';
@@ -58,7 +60,11 @@ SendResult _successResult(String transferId, {int byteCountOnServer = 4096}) {
 /// the repo needs a `userId` to actually write anything.
 const String _testUid = 'u-tester';
 
-ProviderContainer _container(TransferService service, Directory tmp) {
+ProviderContainer _container(
+  TransferService service,
+  Directory tmp, {
+  AuthSession? session,
+}) {
   return ProviderContainer(
     overrides: [
       transferServiceProvider.overrideWith((ref) async => service),
@@ -68,8 +74,33 @@ ProviderContainer _container(TransferService service, Directory tmp) {
           directoryOverride: tmp,
         ),
       ),
+      // M-org-1a item 5: the queue stamps the acting org onto each
+      // history entry, so it reads the session. Default is a signed-in
+      // account in personal mode, which is what every pre-existing case
+      // in this file assumes.
+      authSessionProvider.overrideWith(
+        () => _StubSession(
+          session ??
+              const AuthSession(
+                userId: _testUid,
+                email: 'tester@example.com',
+                handle: 'tester',
+                fingerprint: '',
+                mfaEnabled: false,
+                emailVerified: true,
+              ),
+        ),
+      ),
     ],
   );
+}
+
+class _StubSession extends AuthNotifier {
+  _StubSession(this._session);
+  final AuthSession? _session;
+
+  @override
+  Future<AuthSession?> build() async => _session;
 }
 
 void main() {
@@ -149,6 +180,86 @@ void main() {
     ).readAll();
     expect(entries, hasLength(1));
     expect(entries.single.transferId, 't-1');
+  });
+
+  test('a queued send records the organisation it was made for', () async {
+    // The whole point of the field: before it, the server knew which
+    // org a send was billed to and appeared under, and the device that
+    // made it did not. A history that cannot answer "was this one mine?"
+    // is not much of a history.
+    final svc = _MockTransferService();
+    when(
+      () => svc.send(
+        mode: any(named: 'mode'),
+        recipient: any(named: 'recipient'),
+        source: any(named: 'source'),
+        linkPassword: any(named: 'linkPassword'),
+        recipientEmail: any(named: 'recipientEmail'),
+        maxDownloads: any(named: 'maxDownloads'),
+        onProgress: any(named: 'onProgress'),
+        cancel: any(named: 'cancel'),
+      ),
+    ).thenAnswer((_) async => _successResult('t-org'));
+
+    final container = _container(
+      svc,
+      tmp,
+      session: const AuthSession(
+        userId: _testUid,
+        email: 'tester@example.com',
+        handle: 'tester',
+        fingerprint: '',
+        mfaEnabled: false,
+        emailVerified: true,
+        orgId: 'org-1',
+        orgName: 'Rickert LLP',
+      ),
+    );
+    addTearDown(container.dispose);
+
+    await container.read(sendQueueProvider.notifier).start(
+      recipient: _lookup(),
+      recipientLabel: 'alice@example.com',
+      files: [_picked('a.pdf')],
+    );
+
+    final entries = await TransferHistoryRepository(
+      userId: _testUid,
+      directoryOverride: tmp,
+    ).readAll();
+    expect(entries, hasLength(1));
+    expect((entries.single as SentHistoryEntry).orgName, 'Rickert LLP');
+  });
+
+  test('a personal send records no organisation', () async {
+    final svc = _MockTransferService();
+    when(
+      () => svc.send(
+        mode: any(named: 'mode'),
+        recipient: any(named: 'recipient'),
+        source: any(named: 'source'),
+        linkPassword: any(named: 'linkPassword'),
+        recipientEmail: any(named: 'recipientEmail'),
+        maxDownloads: any(named: 'maxDownloads'),
+        onProgress: any(named: 'onProgress'),
+        cancel: any(named: 'cancel'),
+      ),
+    ).thenAnswer((_) async => _successResult('t-personal'));
+
+    final container = _container(svc, tmp);
+    addTearDown(container.dispose);
+
+    await container.read(sendQueueProvider.notifier).start(
+      recipient: _lookup(),
+      recipientLabel: 'alice@example.com',
+      files: [_picked('a.pdf')],
+    );
+
+    final entries = await TransferHistoryRepository(
+      userId: _testUid,
+      directoryOverride: tmp,
+    ).readAll();
+    expect((entries.single as SentHistoryEntry).orgName, isNull);
   });
 
   test('three-file batch: all succeed, all done in order', () async {

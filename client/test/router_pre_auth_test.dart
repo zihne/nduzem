@@ -61,6 +61,7 @@ void main() {
         // M-org-1a item 5. It acts on the signed-in account's active org
         // context, so there is nothing a signed-out visitor could be
         // shown — and everything behind it is admin-gated server-side.
+        '/team',
       ]) {
         expect(isPreAuthSurface(path), isFalse, reason: path);
       }

@@ -45,6 +45,7 @@ class SentHistoryEntry extends TransferHistoryEntry {
     required this.recipientLabel,
     required this.maxDownloads,
     required this.hasPassword,
+    this.orgName,
   });
 
   /// `'app'` or `'link'`.
@@ -62,6 +63,26 @@ class SentHistoryEntry extends TransferHistoryEntry {
   /// transfer.
   final bool hasPassword;
 
+  /// The organisation this send was made for, or null for a personal
+  /// send (M-org-1a item 5).
+  ///
+  /// The NAME, not the id, and recorded as it stood at the time. This
+  /// is a receipt, not a foreign key: a renamed org should not rewrite
+  /// what the sender was told when they sent, and an id would mean
+  /// nothing to the person reading their own history. Nothing joins on
+  /// it.
+  ///
+  /// Why it is here at all: org context decides who can see the send in
+  /// the firm's activity record and which balance it is billed to, and
+  /// before this field a member's own device could not tell you which
+  /// of their sends had gone to the firm. A record that cannot answer
+  /// "was this one mine?" is not much of a record.
+  ///
+  /// Nullable and absent from older entries on purpose — entries
+  /// written before this existed are personal-or-unknown, and claiming
+  /// otherwise would be inventing history.
+  final String? orgName;
+
   @override
   Map<String, dynamic> toJson() => {
         'kind': 'sent',
@@ -73,6 +94,7 @@ class SentHistoryEntry extends TransferHistoryEntry {
         'recipient_label': recipientLabel,
         'max_downloads': maxDownloads,
         'has_password': hasPassword,
+        if (orgName != null) 'org_name': orgName,
       };
 
   static SentHistoryEntry fromJson(Map<String, dynamic> m) =>
@@ -85,6 +107,7 @@ class SentHistoryEntry extends TransferHistoryEntry {
         recipientLabel: m['recipient_label'] as String?,
         maxDownloads: (m['max_downloads'] as num?)?.toInt() ?? 1,
         hasPassword: m['has_password'] as bool? ?? false,
+        orgName: m['org_name'] as String?,
       );
 }
 

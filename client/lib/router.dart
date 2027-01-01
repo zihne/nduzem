@@ -19,6 +19,7 @@ import 'features/billing/paywall_screen.dart';
 import 'features/history/transfer_history_screen.dart';
 import 'features/home/home_screen.dart';
 import 'features/orgs/org_invite_screen.dart';
+import 'features/orgs/team_screen.dart';
 import 'features/transfers/batch_send_screen.dart';
 import 'features/settings/delete_account_screen.dart';
 import 'features/drops/drop_arrivals_screen.dart';
@@ -248,6 +249,15 @@ final routerProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: '/history',
         builder: (_, __) => const TransferHistoryScreen(),
+      ),
+      // Managing an organisation's people (M-org-1a item 5). NOT on the
+      // pre-auth allowlist: it acts on the signed-in account's active
+      // org context, so there is nothing for a signed-out visitor to
+      // see. It takes no org in the path for the same reason — a second
+      // way to choose an org would be a second source of truth.
+      GoRoute(
+        path: '/team',
+        builder: (_, __) => const TeamScreen(),
       ),
       GoRoute(
         path: '/receive/:transferId',
