@@ -199,6 +199,10 @@ class HomeScreen extends ConsumerWidget {
                   _identityLine(data),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
+                const SizedBox(height: 12),
+                _PendingInviteCard(
+                  token: ref.watch(pendingInviteTokenProvider).valueOrNull,
+                ),
                 const SizedBox(height: 24),
                 _FingerprintCard(
                   fingerprint: fingerprint,
@@ -551,6 +555,39 @@ class _FingerprintCard extends StatelessWidget {
               ],
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Offers to finish an invitation the user opened before they had an
+/// account (M-org-1a item 4).
+///
+/// That detour — tap the link, register, confirm an address, come back —
+/// is the ORDINARY path for an invitee, not an edge case, and without
+/// somewhere to resume from, "come back" would mean finding the original
+/// email again. Renders nothing when there is no pending token, which is
+/// almost always.
+class _PendingInviteCard extends StatelessWidget {
+  const _PendingInviteCard({required this.token});
+
+  final String? token;
+
+  @override
+  Widget build(BuildContext context) {
+    final value = token;
+    if (value == null || value.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Card(
+        color: Theme.of(context).colorScheme.tertiaryContainer,
+        child: ListTile(
+          leading: const Icon(Icons.mark_email_unread_outlined),
+          title: const Text('You have an invitation waiting'),
+          subtitle: const Text('Finish joining the organisation.'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => context.push('/org-invite?token=$value'),
         ),
       ),
     );

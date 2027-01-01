@@ -8,6 +8,7 @@ import '../../api/drop_uploads_api.dart';
 import '../../api/drops_api.dart';
 import '../../api/links_api.dart';
 import '../../api/transfers_api.dart';
+import '../../api/orgs_api.dart';
 import '../../api/users_api.dart';
 import '../../core/config.dart';
 import '../drops/drop_upload_service.dart';
@@ -20,6 +21,7 @@ import '../../native/saf_saver.dart';
 import '../../storage/secure_storage.dart';
 import '../billing/iap_purchase_service.dart';
 import '../history/transfer_history_provider.dart';
+import '../orgs/pending_invite.dart';
 import '../transfers/recipient_cache.dart';
 import '../transfers/transfer_service.dart';
 import '../verify_contact/verified_contacts_repo.dart';
@@ -60,6 +62,7 @@ class _AuthWiring {
     required this.repository,
     required this.dropsApi,
     required this.dropUploadsApi,
+    required this.orgsApi,
   });
   final AuthApi authApi;
   final UsersApi usersApi;
@@ -68,6 +71,7 @@ class _AuthWiring {
   final BillingApi billingApi;
   final DropsApi dropsApi;
   final DropUploadsApi dropUploadsApi;
+  final OrgsApi orgsApi;
   final AuthRepository repository;
 }
 
@@ -81,6 +85,10 @@ final _authWiringProvider = FutureProvider<_AuthWiring>((ref) async {
     config: config,
     // Late-binding closure: the repo isn't built yet at construction.
     tokenSource: _LateBoundTokenSource(() => repo),
+    // Same late binding, same reason, and the repository implements
+    // both interfaces so there is exactly one place that knows which
+    // org this device acts for (M-org-1a item 4).
+    orgContext: _LateBoundOrgContext(() => repo),
   );
   final authApi = AuthApi(client);
   final usersApi = UsersApi(client);
@@ -89,9 +97,11 @@ final _authWiringProvider = FutureProvider<_AuthWiring>((ref) async {
   final billingApi = BillingApi(client);
   final dropsApi = DropsApi(client);
   final dropUploadsApi = DropUploadsApi(client);
+  final orgsApi = OrgsApi(client);
   repo = AuthRepository(
     api: authApi,
     usersApi: usersApi,
+    orgsApi: orgsApi,
     storage: storage,
     keys: keys,
   );
@@ -105,6 +115,7 @@ final _authWiringProvider = FutureProvider<_AuthWiring>((ref) async {
     billingApi: billingApi,
     dropsApi: dropsApi,
     dropUploadsApi: dropUploadsApi,
+    orgsApi: orgsApi,
     repository: repo,
   );
 });
@@ -150,6 +161,51 @@ final dropsApiProvider = FutureProvider<DropsApi>((ref) async {
 final usersApiProvider = FutureProvider<UsersApi>((ref) async {
   final wiring = await ref.watch(_authWiringProvider.future);
   return wiring.usersApi;
+});
+
+/// `/v1/orgs/*` (M-org-1a). Reachable with no session, because the
+/// invitation preview is — see the `/org-invite` entry in the router's
+/// `atAuthSurface` list.
+final orgsApiProvider = FutureProvider<OrgsApi>((ref) async {
+  final wiring = await ref.watch(_authWiringProvider.future);
+  return wiring.orgsApi;
+});
+
+/// Every org the signed-in account belongs to (M-org-1a item 5).
+///
+/// The switcher and the Team screen both need this list, and both need
+/// it to be the SAME list the context was derived from — a switcher
+/// offering an org the server would 403 is worse than no switcher.
+///
+/// Returns empty rather than throwing when there is no session or the
+/// account is unverified, because `GET /v1/orgs` requires a verified
+/// account and its 403 in that state means "not verified yet", not "no
+/// orgs". Distinguishing those by catching an error code is how the
+/// unverified case gets mistaken for the empty one.
+///
+/// Invalidate after anything that changes membership: accepting an
+/// invitation, leaving, or an admin removing somebody.
+final myOrgsProvider = FutureProvider<List<OrgSummary>>((ref) async {
+  final session = ref.watch(authSessionProvider).valueOrNull;
+  if (session == null) return const <OrgSummary>[];
+  final api = await ref.watch(orgsApiProvider.future);
+  return api.myOrgs();
+});
+
+/// An invitation opened but not yet accepted (M-org-1a item 4). Plain
+/// [Provider] rather than a FutureProvider: it wraps storage, it does
+/// not read it eagerly.
+final pendingInviteStoreProvider = Provider<PendingInviteStore>((ref) {
+  return PendingInviteStore(ref.watch(secureStorageProvider));
+});
+
+/// The pending invitation token, read from storage.
+///
+/// Watched by the home screen so it can offer to finish an invitation
+/// the user started before they had an account — which is the ordinary
+/// case, not an edge one.
+final pendingInviteTokenProvider = FutureProvider<String?>((ref) async {
+  return ref.watch(pendingInviteStoreProvider).read();
 });
 
 final billingApiProvider = FutureProvider<BillingApi>((ref) async {
@@ -284,6 +340,24 @@ class AuthNotifier extends AsyncNotifier<AuthSession?> {
     }
   }
 
+  /// Act for [org] from now on, or for nobody but yourself when null
+  /// (M-org-1a item 5).
+  ///
+  /// Persists the choice as a PREFERENCE, not just as the current
+  /// context, so the next `refreshMe` honours it rather than undoing it.
+  /// See `AuthRepository.syncOrgContext` for why those are two keys.
+  ///
+  /// Failures are NOT swallowed here, unlike [refreshMe]. A switch that
+  /// silently did not happen would leave the user looking at one context
+  /// while sending under another, and "which account is this billed to"
+  /// is the question the control exists to answer.
+  Future<void> switchOrgContext(OrgSummary? org) async {
+    final current = state.value;
+    if (current == null) return;
+    final repo = await ref.read(authRepositoryProvider.future);
+    state = AsyncData(await repo.setOrgContext(current, org));
+  }
+
   /// Persists + updates the in-memory session flag after a successful
   /// TOTP enrolment (or, later, disable). No-op when there's no session.
   Future<void> markMfaEnabled(bool value) async {
@@ -349,6 +423,17 @@ class _LateBoundTokenSource implements TokenSource {
 
   @override
   Future<String?> refreshAccessToken() => _resolveRepo().refreshAccessToken();
+}
+
+/// The org half of the same late binding (M-org-1a item 4). See
+/// [_LateBoundTokenSource] — the repository is constructed after the
+/// client that calls into it.
+class _LateBoundOrgContext implements OrgContext {
+  _LateBoundOrgContext(this._resolveRepo);
+  final AuthRepository Function() _resolveRepo;
+
+  @override
+  Future<String?> readActiveOrgId() => _resolveRepo().readActiveOrgId();
 }
 
 /// Whether this account has an encrypted key backup.

@@ -22,6 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 
 import 'package:nduzem/api/auth_api.dart';
+import 'package:nduzem/api/orgs_api.dart';
 import 'package:nduzem/api/users_api.dart';
 import 'package:nduzem/crypto/fingerprint.dart';
 import 'package:nduzem/crypto/keys.dart';
@@ -33,6 +34,13 @@ import '../../crypto/sodium_test_support.dart';
 class _FakeApi extends Mock implements AuthApi {}
 
 class _FakeUsersApi extends Mock implements UsersApi {}
+
+/// M-org-1a item 4 made `orgsApi` a required dependency of
+/// [AuthRepository]. Required rather than optional on purpose: a
+/// null would silently disable org context, and silently disabling
+/// the thing that decides who gets billed is the failure this
+/// dependency exists to prevent.
+class _FakeOrgsApi extends Mock implements OrgsApi {}
 
 class _FakeStore extends Mock implements SecureStore {}
 
@@ -53,15 +61,23 @@ Future<void> main() async {
     () {
       late _FakeUsersApi usersApi;
       late _FakeStore store;
+      late _FakeOrgsApi orgsApi;
       late AuthRepository repo;
       late IdentityKeypair pair;
 
       setUp(() {
         usersApi = _FakeUsersApi();
         store = _FakeStore();
+        orgsApi = _FakeOrgsApi();
+        // No memberships: `refreshMe` now syncs org context too, so
+        // every test that exercises it reaches this call. An empty
+        // list is the ordinary answer for almost every account and
+        // keeps these tests about what they were about.
+        when(() => orgsApi.myOrgs()).thenAnswer((_) async => const []);
         repo = AuthRepository(
           api: _FakeApi(),
           usersApi: usersApi,
+          orgsApi: orgsApi,
           storage: store,
           keys: keys,
         );
@@ -70,6 +86,10 @@ Future<void> main() async {
         when(() => store.write(any(), any())).thenAnswer((_) async {});
         when(() => store.delete(any())).thenAnswer((_) async {});
         when(() => store.readBytes(any())).thenAnswer((_) async => null);
+        // Needed from M-org-1a item 5: `syncOrgContext` reads the stored
+        // org-context preference on every refresh, so an unstubbed
+        // `read` now returns a bare null where a Future is expected.
+        when(() => store.read(any())).thenAnswer((_) async => null);
 
         when(() => usersApi.me()).thenAnswer(
           (_) async => UserMe(

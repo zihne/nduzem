@@ -21,6 +21,7 @@ import 'package:mocktail/mocktail.dart';
 
 import 'package:nduzem/api/api_client.dart';
 import 'package:nduzem/api/auth_api.dart';
+import 'package:nduzem/api/orgs_api.dart';
 import 'package:nduzem/api/users_api.dart';
 import 'package:nduzem/crypto/keys.dart';
 import 'package:nduzem/features/auth/auth_repository.dart';
@@ -30,6 +31,13 @@ class _FakeApi extends Mock implements AuthApi {}
 
 class _FakeUsersApi extends Mock implements UsersApi {}
 
+/// M-org-1a item 4 made `orgsApi` a required dependency of
+/// [AuthRepository]. Required rather than optional on purpose: a
+/// null would silently disable org context, and silently disabling
+/// the thing that decides who gets billed is the failure this
+/// dependency exists to prevent.
+class _FakeOrgsApi extends Mock implements OrgsApi {}
+
 class _FakeStore extends Mock implements SecureStore {}
 
 class _FakeKeys extends Mock implements KeypairGenerator {}
@@ -37,14 +45,22 @@ class _FakeKeys extends Mock implements KeypairGenerator {}
 void main() {
   late _FakeApi api;
   late _FakeStore store;
+  late _FakeOrgsApi orgsApi;
   late AuthRepository repo;
 
   setUp(() {
     api = _FakeApi();
     store = _FakeStore();
+    orgsApi = _FakeOrgsApi();
+    // No memberships: `refreshMe` now syncs org context too, so
+    // every test that exercises it reaches this call. An empty
+    // list is the ordinary answer for almost every account and
+    // keeps these tests about what they were about.
+    when(() => orgsApi.myOrgs()).thenAnswer((_) async => const []);
     repo = AuthRepository(
       api: api,
       usersApi: _FakeUsersApi(),
+      orgsApi: orgsApi,
       storage: store,
       keys: _FakeKeys(),
     );
